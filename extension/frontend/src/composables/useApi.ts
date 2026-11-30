@@ -4,7 +4,7 @@
  * Backend API base: /api/v1
  * See backend OpenAPI spec at /openapi.json for full endpoint docs.
  */
-import { ref, readonly, computed } from 'vue'
+import { ref, readonly, computed, onMounted } from 'vue'
 import { enqueueDownload, enqueueBulkDownload } from './useDownloads'
 
 const API_BASE = '/api/v1'
@@ -40,6 +40,44 @@ export interface StorageInfo {
   available_gb: number
   used_percent: number
   storage_type?: string
+}
+
+export interface SafeSurfaceStatus {
+  ready: boolean
+  blockers: string[]
+  warnings: string[]
+  navigator_release_available: boolean
+  agt_release_available: boolean
+  firmware: {
+    version: string | null
+    min_required: string
+    compatible: boolean | null
+    known: boolean
+  }
+  protocol: {
+    capabilities: number | null
+    capabilities_compatible: boolean
+    compatible: boolean
+    release_capability_ok: boolean
+    agt_release_path_ok: boolean
+    release_request_known: boolean
+    release_request_stale: boolean
+    release_actual_known: boolean
+    release_actual_stale: boolean
+    release_requested: boolean | null
+    release_actual: boolean | null
+    release_mismatch: boolean
+    agt_status_stale: boolean
+    shutdown_enabled: boolean
+    bench_mode: boolean
+    power_shutdown_requested: boolean
+    shutdown_state: string
+  }
+  frame: {
+    applied: boolean
+    release: Record<string, unknown>
+    critical_mismatches: Record<string, unknown>
+  }
 }
 
 export interface LocationInfo {
@@ -92,12 +130,21 @@ export interface ConnectionStatus {
   signal_strength: number | null
 }
 
+export interface NetworkInterface {
+  name: string
+  mac: string | null
+  ip_addresses: string[]
+  is_up: boolean
+  role: 'hotspot' | 'wifi' | 'ethernet' | 'usb' | 'other' | null
+}
+
 export interface NetworkFullInfo {
   connection: ConnectionStatus
   available_networks: WifiNetwork[]
   is_scanning: boolean
   serial_number: string | null
   hotspot_ssid: string | null
+  interfaces: NetworkInterface[]
 }
 
 /**
@@ -135,6 +182,14 @@ export interface MissionSummary {
   video_count: number
 }
 
+/**
+ * Post-dive processing lifecycle for one dive record.
+ *
+ * `null` on dives recorded before processing became an operator-triggered
+ * step — those have never been offered to the job runner.
+ */
+export type DiveProcessingState = 'pending' | 'running' | 'complete' | 'failed'
+
 /** Persisted dive records from GET /dive/history (dives/dive_*.json). */
 export interface DiveHistorySummary {
   id: string
@@ -154,6 +209,9 @@ export interface DiveHistorySummary {
   image_count: number
   video_count: number
   configuration?: string
+  processing_state: DiveProcessingState | null
+  processing_finished_at: string | null
+  processing_error: string | null
 }
 
 export interface MissionConfig {
@@ -210,6 +268,8 @@ export interface MediaFile {
   thumbnail_url: string | null
   download_url: string
   is_synced: boolean
+  storage_locations: readonly ('internal' | 'external')[]
+  backing_ids: readonly string[]
 }
 
 export interface MediaMission {
@@ -251,16 +311,16 @@ export interface CameraSettings {
   // the load path falls back to (2 s pre, 1 s post) defaults.
   timelapse_light_pre?: TimeValue
   timelapse_light_post?: TimeValue
-  resolution: string
-  image_type: string
-  file_format: string
-  video_file_format: string
-  frame_rate: number
-  focus: string
-  iso: string
-  white_balance: string
-  exposure: string
-  sharpness: string
+  // Image/video *quality* now lives in the global camera preset
+  // (see CameraPreset / usePresets). These per-phase fields are retained
+  // only for backward-compat with older saved configurations and are not
+  // applied to hardware. focus and file-format fields were removed.
+  resolution?: string
+  frame_rate?: number
+  iso?: string
+  white_balance?: string
+  exposure?: string
+  sharpness?: string
   sleep_timer_enabled: boolean
   sleep_timer: TimeValue
 }
@@ -277,6 +337,7 @@ export interface LightSettings {
 export interface DescentPhase {
   camera: CameraSettings
   light: LightSettings
+  auto_white_balance?: boolean
 }
 
 export interface BottomPhase {
@@ -284,6 +345,7 @@ export interface BottomPhase {
   camera_delay: TimeValue
   light: LightSettings
   light_delay: TimeValue
+  auto_white_balance?: boolean
 }
 
 export interface ReleaseWeight {
@@ -298,6 +360,7 @@ export interface AscentPhase {
   camera: CameraSettings
   light: LightSettings
   release_weight: ReleaseWeight
+  auto_white_balance?: boolean
 }
 
 export interface RecoverySettings {
@@ -322,6 +385,65 @@ export interface DeploymentConfiguration {
 export interface ConfigurationSummary {
   name: string
   created_at: string
+  updated_at: string
+}
+
+// ── Camera settings + preset types ──────────────────────────────────
+//
+// Field names mirror the camera's native protocol keys (as forwarded by
+// the br4kcam-manager), so a preset re-applies verbatim. Every field is
+// optional: reads return whatever the camera reports, writes send only
+// the keys you set. base/advanced are intentionally open maps so the
+// experimental Advanced panel can expose the full setting surface.
+
+export interface VideoResolution {
+  width: number
+  height: number
+}
+
+export interface CameraVideoSettings {
+  channel?: number
+  encode_profile?: number
+  /** 1 = H.264, 5 = H.265 */
+  encode_type?: number
+  /** Supported resolutions (read-only). */
+  pixel_list?: VideoResolution[]
+  pic_width?: number
+  pic_height?: number
+  /** 0 = VBR, 1 = CBR */
+  rc_mode?: number
+  bitrate?: number
+  /** Read-only. */
+  max_framerate?: number
+  frame_rate?: number
+  gop?: number
+}
+
+export type CameraBaseSettings = Record<string, number | undefined>
+export type CameraAdvancedSettings = Record<string, number | undefined>
+
+export interface CameraSettingsBundle {
+  video: CameraVideoSettings
+  base: CameraBaseSettings
+  advanced: CameraAdvancedSettings
+}
+
+export interface CameraPreset extends CameraSettingsBundle {
+  name: string
+  camera_model?: string
+  created_at?: string
+  updated_at?: string
+}
+
+export interface CameraPresetSummary {
+  name: string
+  camera_model: string
+  created_at: string
+  updated_at: string
+}
+
+export interface ActivePreset {
+  name: string | null
   updated_at: string
 }
 
@@ -354,6 +476,25 @@ async function postApi<T>(endpoint: string, body?: unknown): Promise<T> {
   } finally {
     clearTimeout(timeout)
   }
+  if (!response.ok) {
+    let detail = `${response.status} ${response.statusText}`
+    try {
+      const errBody = await response.json() as { error?: string }
+      if (errBody?.error) detail = errBody.error
+    } catch {
+      /* non-JSON error body */
+    }
+    throw new Error(`API error: ${detail}`)
+  }
+  return response.json()
+}
+
+async function putApi<T>(endpoint: string, body?: unknown): Promise<T> {
+  const response = await fetch(`${API_BASE}${endpoint}`, {
+    method: 'PUT',
+    headers: body ? { 'Content-Type': 'application/json' } : {},
+    body: body ? JSON.stringify(body) : undefined,
+  })
   if (!response.ok) {
     let detail = `${response.status} ${response.statusText}`
     try {
@@ -437,6 +578,34 @@ export function useStorage() {
   return { storage: readonly(storage), loading: readonly(loading), error: readonly(error), fetchStorage }
 }
 
+export function useSafeSurfaceStatus() {
+  const status = ref<SafeSurfaceStatus | null>(null)
+  const loading = ref(false)
+  const error = ref<string | null>(null)
+
+  async function fetchSafeSurfaceStatus(): Promise<SafeSurfaceStatus | null> {
+    loading.value = true
+    error.value = null
+    try {
+      status.value = await fetchApi<SafeSurfaceStatus>('/safe-surface/status')
+      return status.value
+    } catch (e) {
+      error.value = e instanceof Error ? e.message : 'Failed to verify safe-surface status'
+      status.value = null
+      return null
+    } finally {
+      loading.value = false
+    }
+  }
+
+  return {
+    status: readonly(status),
+    loading: readonly(loading),
+    error: readonly(error),
+    fetchSafeSurfaceStatus,
+  }
+}
+
 export function useLocation() {
   const location = ref<LocationInfo | null>(null)
   const loading = ref(false)
@@ -505,6 +674,7 @@ export function useWifiNetworks() {
   const connectionStatus = ref<ConnectionStatus | null>(null)
   const serialNumber = ref<string | null>(null)
   const hotspotSsid = ref<string | null>(null)
+  const interfaces = ref<NetworkInterface[]>([])
   const wlanState = ref<WlanState | null>(null)
   const loading = ref(false)
   const scanning = ref(false)
@@ -520,6 +690,7 @@ export function useWifiNetworks() {
       connectionStatus.value = info.connection
       serialNumber.value = info.serial_number
       hotspotSsid.value = info.hotspot_ssid
+      interfaces.value = info.interfaces ?? []
     } catch (e) {
       error.value = e instanceof Error ? e.message : 'Failed to fetch networks'
     } finally {
@@ -645,6 +816,7 @@ export function useWifiNetworks() {
     connectionStatus: readonly(connectionStatus),
     serialNumber: readonly(serialNumber),
     hotspotSsid: readonly(hotspotSsid),
+    interfaces: readonly(interfaces),
     wlanState: readonly(wlanState),
     loading: readonly(loading),
     scanning: readonly(scanning),
@@ -792,6 +964,208 @@ export function useDiveHistory() {
     error: readonly(error),
     fetchDives,
     deleteDiveRecord,
+  }
+}
+
+// ── Post-dive processing composables ────────────────────────────────
+
+export type DiveProcessingStepStatus = 'pending' | 'running' | 'done' | 'skipped' | 'failed'
+
+export interface DiveProcessingStep {
+  key: string
+  label: string
+  status: DiveProcessingStepStatus
+  /** Human-readable outcome, e.g. the USB path a step wrote to. */
+  detail: string
+}
+
+export interface DiveProcessingSession {
+  session_id: string
+  dive_id: string
+  steps: DiveProcessingStep[]
+  started_at: string
+  finished_at: string | null
+  done: boolean
+  success: boolean
+  error: string | null
+  safe_to_remove_usb: boolean
+  /** Only the lines from the requested `from_line` onward. */
+  lines: string[]
+  total_lines: number
+}
+
+export interface DiveProcessingStatusResponse {
+  session: DiveProcessingSession | null
+}
+
+export interface DiveProcessingStartResult {
+  ok: boolean
+  session_id: string | null
+  /** Backend message; the 409 conflict text when another dive is busy. */
+  error: string | null
+  conflict: boolean
+}
+
+const PROCESSING_POLL_MS = 1500
+
+/**
+ * Processing state is module-level (like the download queue) because the
+ * Previous Dives page and the app-wide status bar have to watch the same
+ * run: the backend allows one job at a time, and the operator needs to see
+ * it whichever screen they navigate to.
+ */
+const processingSession = ref<DiveProcessingSession | null>(null)
+const processingLines = ref<string[]>([])
+const processingStarting = ref(false)
+const processingError = ref<string | null>(null)
+const processingDismissedId = ref<string | null>(null)
+let processingLineCursor = 0
+let processingPollTimer: number | undefined
+
+function applyProcessingStatus(next: DiveProcessingSession | null, fromLine: number) {
+  if (!next) {
+    processingSession.value = null
+    processingLines.value = []
+    processingLineCursor = 0
+    return
+  }
+  const isNewSession = next.session_id !== processingSession.value?.session_id
+  if (isNewSession || fromLine === 0) {
+    processingLines.value = [...next.lines]
+  } else if (next.lines.length > 0) {
+    processingLines.value = [...processingLines.value, ...next.lines]
+  }
+  processingLineCursor = next.total_lines
+  processingSession.value = next
+}
+
+function stopProcessingPolling() {
+  if (processingPollTimer !== undefined) {
+    clearInterval(processingPollTimer)
+    processingPollTimer = undefined
+  }
+}
+
+function startProcessingPolling() {
+  if (processingPollTimer !== undefined) return
+  processingPollTimer = window.setInterval(() => {
+    void refreshProcessingStatus()
+  }, PROCESSING_POLL_MS)
+}
+
+/**
+ * Read the run's progress. Called with no argument it asks the backend for
+ * the most recent session, which is how a reloaded page re-attaches to a
+ * job that is still going.
+ */
+async function refreshProcessingStatus(sessionId?: string): Promise<void> {
+  const target = sessionId ?? processingSession.value?.session_id
+  const known = target !== undefined && target === processingSession.value?.session_id
+  const fromLine = known ? processingLineCursor : 0
+  const params: Record<string, string> = { from_line: String(fromLine) }
+  if (target) params.session_id = target
+  try {
+    const res = await fetchApi<DiveProcessingStatusResponse>('/dive/process/status', params)
+    applyProcessingStatus(res.session, fromLine)
+  } catch {
+    // A job runs for minutes over a boat-deck WiFi link; a dropped poll is
+    // not a reason to abandon the progress view, the next tick retries.
+    return
+  }
+  if (processingSession.value && !processingSession.value.done) {
+    startProcessingPolling()
+  } else {
+    stopProcessingPolling()
+  }
+}
+
+/**
+ * Ask the backend to process `diveId`. Never throws: the caller gets the
+ * backend's own message back so a 409 ("Already processing dive_0041…")
+ * can be shown verbatim.
+ */
+async function startProcessing(diveId: string): Promise<DiveProcessingStartResult> {
+  processingStarting.value = true
+  processingError.value = null
+  try {
+    const response = await fetch(
+      `${API_BASE}/dive/history/${encodeURIComponent(diveId)}/process`,
+      { method: 'POST' },
+    )
+    const body = await response.json().catch(() => null) as
+      { session_id?: string; dive_id?: string; error?: string } | null
+    if (!response.ok) {
+      const message = body?.error || `Failed to start processing (${response.status})`
+      processingError.value = message
+      return { ok: false, session_id: null, error: message, conflict: response.status === 409 }
+    }
+    const sessionId = body?.session_id ?? null
+    processingDismissedId.value = null
+    await refreshProcessingStatus(sessionId ?? undefined)
+    return { ok: true, session_id: sessionId, error: null, conflict: false }
+  } catch (e) {
+    const message = e instanceof Error ? e.message : 'Failed to start processing'
+    processingError.value = message
+    return { ok: false, session_id: null, error: message, conflict: false }
+  } finally {
+    processingStarting.value = false
+  }
+}
+
+export function useDiveProcessing() {
+  const isProcessing = computed(
+    () => processingSession.value !== null && !processingSession.value.done,
+  )
+
+  const currentStep = computed<DiveProcessingStep | null>(
+    () => processingSession.value?.steps.find(s => s.status === 'running') ?? null,
+  )
+
+  const totalSteps = computed(() => processingSession.value?.steps.length ?? 0)
+
+  const finishedSteps = computed(
+    () =>
+      processingSession.value?.steps.filter(
+        s => s.status === 'done' || s.status === 'skipped' || s.status === 'failed',
+      ).length ?? 0,
+  )
+
+  const progressPercent = computed(() => {
+    if (totalSteps.value === 0) return 0
+    return Math.round((finishedSteps.value / totalSteps.value) * 100)
+  })
+
+  const dismissed = computed(
+    () =>
+      processingSession.value !== null
+      && processingDismissedId.value === processingSession.value.session_id,
+  )
+
+  /** Hide a finished run from the status bar; the run itself is untouched. */
+  function dismissProcessing() {
+    if (processingSession.value) {
+      processingDismissedId.value = processingSession.value.session_id
+    }
+  }
+
+  onMounted(() => {
+    void refreshProcessingStatus()
+  })
+
+  return {
+    session: readonly(processingSession),
+    lines: readonly(processingLines),
+    starting: readonly(processingStarting),
+    error: readonly(processingError),
+    isProcessing,
+    currentStep,
+    totalSteps,
+    finishedSteps,
+    progressPercent,
+    dismissed,
+    startProcessing,
+    refreshProcessingStatus,
+    dismissProcessing,
   }
 }
 
@@ -1027,6 +1401,305 @@ export function useConfigurations() {
   }
 }
 
+// ── Camera settings + preset composables ────────────────────────────
+
+// Dev-only mock so the camera UI can be previewed with `vite dev` when no
+// vehicle/camera is reachable. It is used ONLY under import.meta.env.DEV and
+// ONLY as a fallback when the real request fails, so it never affects
+// production or a dev session proxied to a real camera. Remove/ignore for
+// on-vehicle testing.
+const DEV_MOCK_CAMERA_SETTINGS: CameraSettingsBundle = {
+  video: {
+    channel: 0,
+    encode_profile: 2,
+    encode_type: 5,
+    pixel_list: [
+      { width: 3840, height: 2160 },
+      { width: 2560, height: 1440 },
+      { width: 1920, height: 1080 },
+    ],
+    pic_width: 1920,
+    pic_height: 1080,
+    rc_mode: 0,
+    bitrate: 6144,
+    max_framerate: 30,
+    frame_rate: 25,
+    gop: 50,
+  },
+  base: {
+    hue: 128, brightness: 140, sharpness: 128, contrast: 132, saturation: 150, gamma: 128,
+    blc_level: 0, max_exposure: 100, auto_exposureEx: 0, AE_strategy_mode: 0, exposure_time: 100,
+    auto_awb: 0, awb_red: 128, awb_green: 128, awb_blue: 128, awb_auto_mode: 0,
+    awb_style_red: 128, awb_style_green: 128, awb_style_blue: 128,
+    auto_gain_mode: 0, auto_DGain_max: 200, auto_AGain_max: 200, max_sys_gain: 200,
+    manual_AGain_enable: 0, manual_AGain: 128, manual_DGain_enable: 0, manual_DGain: 128,
+    antiFog: 0, frameTurbo_pro: 0, rotate: 0,
+    // DORIS-managed (hidden in the editor):
+    sceneMode: 0,
+  },
+  advanced: {
+    mirror: 1, flip: 1, power_freq: 1, lens_correction: 0,
+    wdr_level: 0, wdr_sensor: 0, wdr_level_sensor: 0, hlc_enable: 0,
+    noiseReduction: 1, _2DNR_level: 1,
+    anti_flicker: 1, low_farme_rate: 0,
+    // DORIS-managed (hidden in the editor):
+    color_black: 0, led_control: 2, auto_iris: 1, scene_mode: 0,
+  },
+}
+
+const DEV_MOCK_PRESETS: CameraPresetSummary[] = [
+  { name: 'Reef daylight', camera_model: 'radcam', created_at: new Date().toISOString(), updated_at: new Date().toISOString() },
+  { name: 'Deep low-light', camera_model: 'radcam', created_at: new Date().toISOString(), updated_at: new Date().toISOString() },
+]
+
+/**
+ * Live RadCam settings via the br4kcam-manager proxy. Reads/writes the
+ * full video + base + advanced setting surface (experimental).
+ */
+export function useCameraSettings() {
+  const settings = ref<CameraSettingsBundle | null>(null)
+  const loading = ref(false)
+  const applying = ref(false)
+  const error = ref<string | null>(null)
+
+  async function fetchSettings(): Promise<CameraSettingsBundle | null> {
+    loading.value = true
+    error.value = null
+    try {
+      settings.value = await fetchApi<CameraSettingsBundle>('/camera/settings')
+      return settings.value
+    } catch (e) {
+      if (import.meta.env.DEV) {
+        settings.value = structuredClone(DEV_MOCK_CAMERA_SETTINGS)
+        error.value = null
+        return settings.value
+      }
+      error.value = e instanceof Error ? e.message : 'Failed to read camera settings'
+      return null
+    } finally {
+      loading.value = false
+    }
+  }
+
+  async function applySettings(
+    bundle: Partial<CameraSettingsBundle>,
+  ): Promise<CameraSettingsBundle | null> {
+    applying.value = true
+    error.value = null
+    try {
+      const fresh = await postApi<CameraSettingsBundle>('/camera/settings', bundle)
+      settings.value = fresh
+      return fresh
+    } catch (e) {
+      error.value = e instanceof Error ? e.message : 'Failed to apply camera settings'
+      return null
+    } finally {
+      applying.value = false
+    }
+  }
+
+  async function applyRecommended(): Promise<boolean> {
+    applying.value = true
+    error.value = null
+    try {
+      await postApi('/camera/settings/recommended')
+      await fetchSettings()
+      return true
+    } catch (e) {
+      error.value = e instanceof Error ? e.message : 'Failed to apply recommended settings'
+      return false
+    } finally {
+      applying.value = false
+    }
+  }
+
+  async function restartCamera(): Promise<boolean> {
+    try {
+      await postApi('/camera/restart')
+      return true
+    } catch (e) {
+      error.value = e instanceof Error ? e.message : 'Failed to restart camera'
+      return false
+    }
+  }
+
+  return {
+    settings: readonly(settings),
+    loading: readonly(loading),
+    applying: readonly(applying),
+    error: readonly(error),
+    fetchSettings,
+    applySettings,
+    applyRecommended,
+    restartCamera,
+  }
+}
+
+/**
+ * Camera preset library: named, downloadable/importable setting bundles
+ * persisted on the vehicle, plus the "active" preset auto-applied at
+ * startup and dive start.
+ */
+export function usePresets() {
+  const presets = ref<CameraPresetSummary[]>([])
+  const activePreset = ref<ActivePreset | null>(null)
+  const loading = ref(false)
+  const error = ref<string | null>(null)
+
+  async function fetchPresets() {
+    loading.value = true
+    error.value = null
+    try {
+      presets.value = await fetchApi<CameraPresetSummary[]>('/camera/presets')
+    } catch (e) {
+      if (import.meta.env.DEV) {
+        presets.value = DEV_MOCK_PRESETS
+        error.value = null
+        return
+      }
+      error.value = e instanceof Error ? e.message : 'Failed to fetch presets'
+    } finally {
+      loading.value = false
+    }
+  }
+
+  async function getPreset(name: string): Promise<CameraPreset | null> {
+    try {
+      return await fetchApi<CameraPreset>(`/camera/presets/${encodeURIComponent(name)}`)
+    } catch (e) {
+      error.value = e instanceof Error ? e.message : 'Failed to load preset'
+      return null
+    }
+  }
+
+  async function savePreset(preset: CameraPreset): Promise<CameraPreset | null> {
+    try {
+      const saved = await postApi<CameraPreset>('/camera/presets', preset)
+      await fetchPresets()
+      return saved
+    } catch (e) {
+      error.value = e instanceof Error ? e.message : 'Failed to save preset'
+      return null
+    }
+  }
+
+  /** Create a preset from the camera's current live settings. */
+  async function snapshotPreset(name: string): Promise<CameraPreset | null> {
+    try {
+      const saved = await postApi<CameraPreset>('/camera/presets', { name, snapshot: true })
+      await fetchPresets()
+      return saved
+    } catch (e) {
+      error.value = e instanceof Error ? e.message : 'Failed to snapshot camera'
+      return null
+    }
+  }
+
+  async function updatePreset(
+    name: string,
+    bundle: Partial<CameraSettingsBundle>,
+  ): Promise<CameraPreset | null> {
+    try {
+      const saved = await putApi<CameraPreset>(
+        `/camera/presets/${encodeURIComponent(name)}`,
+        bundle,
+      )
+      await fetchPresets()
+      return saved
+    } catch (e) {
+      error.value = e instanceof Error ? e.message : 'Failed to update preset'
+      return null
+    }
+  }
+
+  async function deletePreset(name: string): Promise<boolean> {
+    try {
+      await deleteApi(`/camera/presets/${encodeURIComponent(name)}`)
+      presets.value = presets.value.filter(p => p.name !== name)
+      return true
+    } catch (e) {
+      error.value = e instanceof Error ? e.message : 'Failed to delete preset'
+      return false
+    }
+  }
+
+  async function applyPreset(name: string): Promise<CameraSettingsBundle | null> {
+    try {
+      return await postApi<CameraSettingsBundle>(
+        `/camera/presets/${encodeURIComponent(name)}/apply`,
+      )
+    } catch (e) {
+      error.value = e instanceof Error ? e.message : 'Failed to apply preset'
+      return null
+    }
+  }
+
+  /** Trigger a browser download of the preset JSON file. */
+  function downloadPreset(name: string) {
+    const url = `${API_BASE}/camera/presets/${encodeURIComponent(name)}/download`
+    const a = document.createElement('a')
+    a.href = url
+    a.download = ''
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+  }
+
+  /** Import a preset from a user-selected JSON file. */
+  async function importPreset(file: File): Promise<CameraPreset | null> {
+    try {
+      const text = await file.text()
+      const parsed = JSON.parse(text)
+      const saved = await postApi<CameraPreset>('/camera/presets/import', parsed)
+      await fetchPresets()
+      return saved
+    } catch (e) {
+      error.value = e instanceof Error ? e.message : 'Failed to import preset'
+      return null
+    }
+  }
+
+  async function fetchActivePreset() {
+    try {
+      activePreset.value = await fetchApi<ActivePreset>('/camera/active-preset')
+    } catch (e) {
+      if (import.meta.env.DEV) {
+        activePreset.value = { name: 'Reef daylight', updated_at: new Date().toISOString() }
+        return
+      }
+      error.value = e instanceof Error ? e.message : 'Failed to fetch active preset'
+    }
+  }
+
+  async function setActivePreset(name: string | null): Promise<boolean> {
+    try {
+      activePreset.value = await putApi<ActivePreset>('/camera/active-preset', { name })
+      return true
+    } catch (e) {
+      error.value = e instanceof Error ? e.message : 'Failed to set active preset'
+      return false
+    }
+  }
+
+  return {
+    presets: readonly(presets),
+    activePreset: readonly(activePreset),
+    loading: readonly(loading),
+    error: readonly(error),
+    fetchPresets,
+    getPreset,
+    savePreset,
+    snapshotPreset,
+    updatePreset,
+    deletePreset,
+    applyPreset,
+    downloadPreset,
+    importPreset,
+    fetchActivePreset,
+    setActivePreset,
+  }
+}
+
 // ── Dive control composables ────────────────────────────────────────
 
 export interface DiveStatus {
@@ -1048,6 +1721,15 @@ export interface DiveMissionState {
   cancelled_at?: string
 }
 
+export interface DiveStartResult {
+  success: boolean
+  message: string
+  dive_file?: string
+  profile_id?: number
+  receipt?: string
+  receipt_filename?: string
+}
+
 export function useDiveControl() {
   const status = ref<DiveStatus | null>(null)
   const mission = ref<DiveMissionState | null>(null)
@@ -1055,22 +1737,22 @@ export function useDiveControl() {
   const sitlDropLoading = ref(false)
   const error = ref<string | null>(null)
 
-  async function startDive(configurationName?: string, diveData?: Record<string, unknown>): Promise<boolean> {
+  async function startDive(configurationName?: string, diveData?: Record<string, unknown>): Promise<DiveStartResult | null> {
     loading.value = true
     error.value = null
     try {
       const body: Record<string, unknown> = {}
       if (configurationName) body.configuration = configurationName
       if (diveData) Object.assign(body, diveData)
-      const result = await postApi<{ success: boolean; message: string }>('/dive/start', Object.keys(body).length > 0 ? body : undefined)
+      const result = await postApi<DiveStartResult>('/dive/start', Object.keys(body).length > 0 ? body : undefined)
       if (result.success) {
         await fetchDiveStatus()
         await fetchDiveMission()
       }
-      return result.success
+      return result
     } catch (e) {
       error.value = e instanceof Error ? e.message : 'Failed to start dive'
-      return false
+      return null
     } finally {
       loading.value = false
     }
@@ -1167,7 +1849,16 @@ export function useArmingStatus() {
 
   async function fetchArmingStatus() {
     try {
-      status.value = await fetchApi<ArmingStatus>('/vehicle/arming')
+      const next = await fetchApi<ArmingStatus>('/vehicle/arming')
+      const prev = status.value
+      if (!next.armed_known && prev != null) {
+        // Hold the last confirmed armed bit so a dropped HEARTBEAT
+        // cannot flip the top banner red, then green on the next poll.
+        status.value = { ...next, armed: prev.armed }
+      } else {
+        status.value = next
+      }
+      error.value = null
     } catch (e) {
       error.value = e instanceof Error ? e.message : 'Failed to fetch arming status'
     }

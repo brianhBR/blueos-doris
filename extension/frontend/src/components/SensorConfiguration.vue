@@ -18,6 +18,7 @@ import {
   mdiCogOutline,
   mdiChip,
   mdiBugOutline,
+  mdiWeight,
 } from '@mdi/js'
 import { useSensors } from '../composables/useApi'
 import type { SensorModule as ApiSensorModule } from '../composables/useApi'
@@ -275,6 +276,29 @@ async function stopIpcamRecording() {
   }
 }
 
+// ── Camera restart ──────────────────────────────────────────────────
+// Restarts the camera via the DORIS backend (which power-cycles / re-inits
+// the RadCam through the br4kcam-manager).  Moved here from the
+// Configuration tab so all live camera hardware controls live together.
+const cameraRestartBusy = ref(false)
+const cameraRestartMsg = ref('')
+
+async function restartCameraNow() {
+  if (cameraRestartBusy.value) return
+  cameraRestartBusy.value = true
+  cameraRestartMsg.value = ''
+  try {
+    const resp = await fetch('/api/v1/camera/restart', { method: 'POST' })
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
+    cameraRestartMsg.value = 'Camera restart requested.'
+  } catch (e) {
+    cameraRestartMsg.value = e instanceof Error ? e.message : 'Restart failed'
+  } finally {
+    cameraRestartBusy.value = false
+    setTimeout(() => { cameraRestartMsg.value = '' }, 5000)
+  }
+}
+
 // ── Tracker GPS data ────────────────────────────────────────────────
 interface TrackerGPS {
   fix_type: number
@@ -291,6 +315,52 @@ interface TrackerGPS {
 
 const trackerGps = ref<TrackerGPS | null>(null)
 let trackerInterval: number | undefined
+const agtBenchMode = ref(false)
+const agtShutdownPolicyLoading = ref(false)
+const agtShutdownPolicyError = ref('')
+
+async function fetchAgtShutdownPolicy() {
+  agtShutdownPolicyLoading.value = true
+  agtShutdownPolicyError.value = ''
+  try {
+    const response = await fetch('/api/v1/artemis/shutdown-policy')
+    if (!response.ok) throw new Error(`HTTP ${response.status}`)
+    const policy = await response.json()
+    agtBenchMode.value = Boolean(policy.bench_mode)
+  } catch (error) {
+    agtShutdownPolicyError.value =
+      error instanceof Error ? error.message : 'Could not load shutdown policy'
+  } finally {
+    agtShutdownPolicyLoading.value = false
+  }
+}
+
+async function setAgtBenchMode(enabled: boolean) {
+  const previous = agtBenchMode.value
+  agtBenchMode.value = enabled
+  agtShutdownPolicyLoading.value = true
+  agtShutdownPolicyError.value = ''
+  try {
+    const response = await fetch('/api/v1/artemis/shutdown-policy', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ bench_mode: enabled }),
+    })
+    const result = await response.json().catch(() => ({}))
+    if (!response.ok) throw new Error(result.error || `HTTP ${response.status}`)
+    agtBenchMode.value = Boolean(result.bench_mode)
+  } catch (error) {
+    agtBenchMode.value = previous
+    agtShutdownPolicyError.value =
+      error instanceof Error ? error.message : 'Could not save shutdown policy'
+  } finally {
+    agtShutdownPolicyLoading.value = false
+  }
+}
+
+function onAgtBenchModeChange(event: Event) {
+  void setAgtBenchMode((event.target as HTMLInputElement).checked)
+}
 
 async function refreshTrackerGps() {
   try {
@@ -670,6 +740,62 @@ function lightTestOff() {
   }
 }
 
+// ── Weight release test button ──────────────────────────────────────
+// Same hold-to-test shape as the light: the backend sets DORIS_RLS_TST and
+// doris.lua energises the release output (Navigator relay on SERVO14, mirrored
+// to the AGT) only while that parameter stays asserted, and only before a dive
+// has started.  Lua lets go on its own ~10s after the last request, so the
+// keepalive below is what keeps the release held rather than what arms it.
+const releaseTestActive = ref(false)
+const releaseTestError = ref('')
+let releaseKeepAlive: number | undefined
+
+async function setReleaseTest(active: boolean): Promise<boolean> {
+  try {
+    const resp = await fetch('/api/v1/release/test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ active }),
+    })
+    const data = await resp.json()
+    if (!data.success) {
+      const msg = data.error || `Release test failed (HTTP ${resp.status})`
+      console.warn('[DORIS] Release test error:', msg)
+      releaseTestError.value = msg
+      return false
+    }
+    releaseTestError.value = ''
+    return true
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : 'Network error'
+    console.warn('[DORIS] Release test fetch failed:', msg)
+    releaseTestError.value = msg
+    return false
+  }
+}
+
+async function releaseTestOn() {
+  if (releaseTestActive.value) return
+  releaseTestActive.value = true
+  releaseTestError.value = ''
+  const ok = await setReleaseTest(true)
+  if (!ok || !releaseTestActive.value) {
+    releaseTestActive.value = false
+    return
+  }
+  releaseKeepAlive = setInterval(() => setReleaseTest(true), 1500) as unknown as number
+}
+
+function releaseTestOff() {
+  const wasActive = releaseTestActive.value
+  releaseTestActive.value = false
+  if (releaseKeepAlive) { clearInterval(releaseKeepAlive); releaseKeepAlive = undefined }
+  if (wasActive) {
+    setReleaseTest(false)
+    setTimeout(() => setReleaseTest(false), 300)
+  }
+}
+
 // ── Barometer surface calibration ────────────────────────────────────
 type BaroCalState = 'idle' | 'calibrating' | 'done' | 'error'
 const baroCalState = ref<BaroCalState>('idle')
@@ -741,6 +867,7 @@ let pollInterval: number | undefined
 
 onMounted(() => {
   fetchModules()
+  void fetchAgtShutdownPolicy()
   pollInterval = setInterval(fetchModules, 5000) as unknown as number
 })
 
@@ -750,6 +877,9 @@ onUnmounted(() => {
   if (ipcamStatusInterval) clearInterval(ipcamStatusInterval)
   if (trackerInterval) clearInterval(trackerInterval)
   if (lightKeepAlive) clearInterval(lightKeepAlive)
+  // Leaving the page must not leave the release energised; Lua's timeout is
+  // the backstop, this makes it immediate.
+  releaseTestOff()
   stopIridiumPolling()
   stopDebugPolling()
   if (snapshotUrl.value) URL.revokeObjectURL(snapshotUrl.value)
@@ -1114,6 +1244,25 @@ const getStatusColor = (moduleStatus: string) => {
                 </div>
                 <p v-if="ipcamRecordError" class="text-xs" style="color: #f87171">{{ ipcamRecordError }}</p>
               </div>
+
+              <div class="rounded-lg p-3 space-y-2" style="background-color: rgba(14, 36, 70, 0.6); border: 1px solid rgba(65, 185, 195, 0.25)">
+                <span class="text-xs font-medium" style="color: #96EEF2">Camera hardware</span>
+                <p class="text-xs leading-relaxed" style="color: rgba(150, 238, 242, 0.65)">
+                  Re-initialises the RadCam through the 4K Cam Manager. Use if the stream stalls or the camera stops responding.
+                </p>
+                <button
+                  type="button"
+                  :disabled="cameraRestartBusy"
+                  class="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg text-sm transition-all disabled:opacity-50 disabled:cursor-not-allowed"
+                  style="background-color: rgba(221, 44, 29, 0.15); color: #fca5a5; border: 1px solid rgba(221, 44, 29, 0.45)"
+                  @click.stop="restartCameraNow()"
+                >
+                  <Loader2 v-if="cameraRestartBusy" class="w-4 h-4 animate-spin" />
+                  <RefreshCw v-else class="w-4 h-4" />
+                  Restart Camera
+                </button>
+                <p v-if="cameraRestartMsg" class="text-xs" style="color: rgba(150, 238, 242, 0.7)">{{ cameraRestartMsg }}</p>
+              </div>
             </div>
 
             <!-- Inline light test button -->
@@ -1183,6 +1332,54 @@ const getStatusColor = (moduleStatus: string) => {
               <div class="flex items-center justify-end px-2 py-1" style="background-color: rgba(14, 36, 70, 0.8)">
                 <span class="text-xs" style="color: rgba(150, 238, 242, 0.4)">Updates every 5s</span>
               </div>
+            </div>
+
+            <!-- Persistent deployment/bench shutdown policy -->
+            <div
+              v-if="mod.type === 'tracker'"
+              class="mt-3 rounded-lg p-3"
+              style="background-color: rgba(14, 36, 70, 0.6); border: 1px solid rgba(65, 185, 195, 0.25)"
+            >
+              <div class="flex items-start justify-between gap-4">
+                <div>
+                  <div class="text-sm font-medium" style="color: #96EEF2">
+                    Bench mode
+                  </div>
+                  <p class="mt-1 text-xs leading-relaxed" style="color: rgba(150, 238, 242, 0.65)">
+                    {{ agtBenchMode
+                      ? 'Automatic payload cutoff is disabled. BlueOS will close the dive but withhold PWR_ACK.'
+                      : 'Deployment default: mission completion shuts down BlueOS and cuts payload power.' }}
+                  </p>
+                </div>
+                <label class="relative inline-flex cursor-pointer items-center">
+                  <input
+                    type="checkbox"
+                    class="peer sr-only"
+                    :checked="agtBenchMode"
+                    :disabled="agtShutdownPolicyLoading"
+                    @change="onAgtBenchModeChange"
+                  />
+                  <span
+                    class="h-6 w-11 rounded-full transition-colors"
+                    :style="{
+                      backgroundColor: agtBenchMode ? '#FCD869' : 'rgba(150, 238, 242, 0.2)',
+                      opacity: agtShutdownPolicyLoading ? '0.5' : '1',
+                    }"
+                  >
+                    <span
+                      class="block h-5 w-5 rounded-full bg-white transition-transform"
+                      :style="{
+                        marginTop: '2px',
+                        marginLeft: '2px',
+                        transform: agtBenchMode ? 'translateX(20px)' : 'translateX(0)',
+                      }"
+                    />
+                  </span>
+                </label>
+              </div>
+              <p v-if="agtShutdownPolicyError" class="mt-2 text-xs" style="color: #F87171">
+                {{ agtShutdownPolicyError }}
+              </p>
             </div>
 
             <!-- Iridium test button -->
@@ -1433,6 +1630,54 @@ const getStatusColor = (moduleStatus: string) => {
             </div>
           </div>
         </div>
+      </div>
+
+      <!-- Weight release test -->
+      <div
+        class="mt-4 rounded-lg p-4"
+        style="background-color: rgba(14, 36, 70, 0.5); border: 1px solid rgba(65, 185, 195, 0.2)"
+      >
+        <div class="flex items-center gap-3 mb-2">
+          <svg class="w-6 h-6" viewBox="0 0 24 24" style="color: #96EEF2">
+            <path :d="mdiWeight" fill="currentColor" />
+          </svg>
+          <h3 class="text-white">Weight Release (SERVO14)</h3>
+        </div>
+        <p class="text-xs leading-relaxed mb-3" style="color: rgba(150, 238, 242, 0.65)">
+          Hold to put voltage across the galvanic release anode and cathode so it can be
+          checked on the bench. The dive script ignores this once a mission has started and
+          drops the output about 10 seconds after the button is released.
+        </p>
+        <button
+          class="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg text-sm transition-all select-none"
+          :style="{
+            backgroundColor: releaseTestError
+              ? 'rgba(239, 68, 68, 0.2)'
+              : releaseTestActive
+                ? 'rgba(221, 44, 29, 0.3)'
+                : 'rgba(14, 36, 70, 0.5)',
+            border: releaseTestError
+              ? '1px solid rgba(239, 68, 68, 0.6)'
+              : releaseTestActive
+                ? '1px solid #DD2C1D'
+                : '1px solid rgba(221, 44, 29, 0.45)',
+            color: releaseTestError ? '#F87171' : releaseTestActive ? '#FCA5A5' : '#96EEF2',
+          }"
+          @mousedown.prevent="releaseTestOn"
+          @mouseup.prevent="releaseTestOff"
+          @mouseleave="releaseTestOff"
+          @touchstart.prevent="releaseTestOn"
+          @touchend.prevent="releaseTestOff"
+          @touchcancel="releaseTestOff"
+        >
+          <svg class="w-4 h-4" viewBox="0 0 24 24" fill="currentColor">
+            <path :d="mdiWeight" />
+          </svg>
+          {{ releaseTestActive ? 'Release ENERGISED' : 'Hold to Test Release' }}
+        </button>
+        <p v-if="releaseTestError" class="mt-1.5 text-xs" style="color: #F87171">
+          {{ releaseTestError }}
+        </p>
       </div>
     </div>
   </div>

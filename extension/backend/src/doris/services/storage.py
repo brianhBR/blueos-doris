@@ -18,20 +18,34 @@ from pathlib import Path
 from urllib.parse import quote
 
 from ..config import settings
+from ..models.camera import (
+    ActivePreset,
+    CameraPreset,
+    CameraPresetSummary,
+)
 from ..models.configuration import (
     ConfigurationSummary,
     DeploymentConfiguration,
 )
 from ..models.dive_history import DiveHistoryEntry
-from ..models.media import MediaFile, MediaMission, MediaType, SyncStatus
+from ..models.media import (
+    MediaFile,
+    MediaMission,
+    MediaType,
+    StorageLocation,
+    SyncStatus,
+)
 
+from .binlog import slug_for_dive
 from .usb_storage import iter_media_files_on_usb, iter_media_scan_roots
 
 logger = logging.getLogger(__name__)
 
 IMAGE_EXTENSIONS = frozenset(("jpg", "jpeg", "png", "gif", "bmp", "tiff", "raw", "dng"))
 VIDEO_EXTENSIONS = frozenset(("mp4", "avi", "mov", "mkv", "webm", "ts"))
-DATA_EXTENSIONS = frozenset(("csv", "json", "bin", "log", "txt", "bag", "mcap", "lua"))
+DATA_EXTENSIONS = frozenset(
+    ("csv", "json", "ndjson", "bin", "log", "txt", "bag", "mcap", "lua")
+)
 ALL_EXTENSIONS = IMAGE_EXTENSIONS | VIDEO_EXTENSIONS | DATA_EXTENSIONS
 
 DATA_ROOT = Path(os.environ.get("DORIS_DATA_ROOT", "/tmp/storage"))
@@ -54,6 +68,40 @@ RECORDER_DIR = "recorder"
 
 # External USB files use this prefix on ``MediaFile.id`` / download ``path=``.
 USB_MEDIA_PREFIX = "usb:"
+
+
+_LEGACY_PRESETS_MIGRATED = False
+
+
+def _migrate_legacy_camera_presets(root: Path, new_dir: Path) -> None:
+    """Copy presets from the old ephemeral location into the bind-mounted dir.
+
+    One-shot per process and best-effort: earlier builds wrote presets to
+    ``DATA_ROOT/camera_presets`` (lost on extension update).  On first access we
+    lift any of those files (including the ``_active.json`` pointer) into the
+    persistent ``userdata`` location, without clobbering files already there.
+    """
+    global _LEGACY_PRESETS_MIGRATED
+    if _LEGACY_PRESETS_MIGRATED:
+        return
+    _LEGACY_PRESETS_MIGRATED = True
+    legacy = root / "camera_presets"
+    try:
+        if legacy.resolve() == new_dir.resolve() or not legacy.is_dir():
+            return
+        moved = 0
+        for f in legacy.glob("*.json"):
+            target = new_dir / f.name
+            if not target.exists():
+                target.write_text(f.read_text())
+                moved += 1
+        if moved:
+            logger.info(
+                "Migrated %d legacy camera preset file(s) %s -> %s",
+                moved, legacy, new_dir,
+            )
+    except Exception as e:
+        logger.warning("Camera preset migration skipped: %s", e)
 
 
 def media_download_id_from_abs_path(path: Path, data_root: Path) -> str:
@@ -98,6 +146,112 @@ def media_abs_path_from_download_id(file_path: str, data_root: Path) -> Path | N
     if not cand.is_relative_to(data_root.resolve()):
         return None
     return cand
+
+
+def _media_preference(media: MediaFile) -> tuple[int, str]:
+    """Prefer an organized USB archive, then another USB path, for display."""
+    normalized = media.id.replace("\\", "/").lower()
+    if normalized.startswith(USB_MEDIA_PREFIX) and "doris/dives/" in normalized:
+        return (2, media.id)
+    if normalized.startswith(USB_MEDIA_PREFIX):
+        return (1, media.id)
+    return (0, media.id)
+
+
+def _copied_media_key(media: MediaFile) -> tuple[object, ...] | None:
+    """Identity for a file that post-dive processing copies onto the USB archive.
+
+    Camera recordings stay in ``ipcam_recordings`` and are also copied under
+    ``dives/<name>/``. Those copies share a filename, size, and capture time.
+    The displayed row is the dive-folder copy (see :func:`_media_preference`).
+    """
+    if (
+        media.filename.lower().endswith(".mcap")
+        or _detect_media_type(media.filename) in (MediaType.IMAGE, MediaType.VIDEO)
+    ):
+        return (
+            "copy",
+            media.filename.casefold(),
+            media.size_bytes,
+            media.created_at.isoformat(),
+        )
+    return None
+
+
+def _deduplicate_media_files(files: list[MediaFile], root: Path) -> list[MediaFile]:
+    """Collapse mount aliases and copied media into logical records.
+
+    First collapse paths that resolve to the same device/inode. Then combine
+    distinct physical copies of a telemetry log, video, or still that share
+    their filename, size, and effective creation time. ``backing_ids`` retains
+    one safe delete target per physical file.
+    """
+    physical_groups: dict[tuple[object, ...], list[MediaFile]] = {}
+    for media in files:
+        path = media_abs_path_from_download_id(media.id, root)
+        try:
+            stat = path.stat() if path is not None else None
+        except OSError:
+            stat = None
+        key: tuple[object, ...] = (
+            ("id", media.id)
+            if stat is None
+            else ("inode", stat.st_dev, stat.st_ino)
+        )
+        physical_groups.setdefault(key, []).append(media)
+
+    physical: list[MediaFile] = []
+    for aliases in physical_groups.values():
+        representative = max(aliases, key=_media_preference)
+        # Seeing the same inode through a USB scan proves it is external; do
+        # not also label its internal bind-mount alias as a second location.
+        external = any(m.id.startswith(USB_MEDIA_PREFIX) for m in aliases)
+        location = (
+            StorageLocation.EXTERNAL if external else StorageLocation.INTERNAL
+        )
+        physical.append(
+            representative.model_copy(
+                update={
+                    "storage_locations": [location],
+                    "backing_ids": [representative.id],
+                }
+            )
+        )
+
+    logical_groups: dict[tuple[object, ...], list[MediaFile]] = {}
+    for media in physical:
+        key = _copied_media_key(media) or ("physical", media.backing_ids[0])
+        logical_groups.setdefault(key, []).append(media)
+
+    logical: list[MediaFile] = []
+    for copies in logical_groups.values():
+        representative = max(copies, key=_media_preference)
+        backing_ids = list(
+            dict.fromkeys(
+                backing_id
+                for copy in copies
+                for backing_id in copy.backing_ids
+            )
+        )
+        locations = {
+            location
+            for copy in copies
+            for location in copy.storage_locations
+        }
+        ordered_locations = [
+            location
+            for location in (StorageLocation.INTERNAL, StorageLocation.EXTERNAL)
+            if location in locations
+        ]
+        logical.append(
+            representative.model_copy(
+                update={
+                    "storage_locations": ordered_locations,
+                    "backing_ids": backing_ids,
+                }
+            )
+        )
+    return logical
 
 
 @dataclass(frozen=True)
@@ -174,6 +328,15 @@ def _best_start_time(data: dict, file: Path) -> datetime | None:
     return None
 
 
+def _dive_display_name(data: dict, dive_file: Path) -> str:
+    """Human label for a dive record (shared by window + BIN-log linking)."""
+    name = str(data.get("dive_name") or "").strip()
+    if name:
+        return name
+    cfg = str(data.get("configuration") or "").strip()
+    return cfg or dive_file.stem.replace("_", " ").title()
+
+
 def _load_dive_windows(root: Path) -> list[_DiveWindow]:
     """Build time windows from dives/dive_*.json for matching recorder files."""
     ddir = root / "dives"
@@ -209,10 +372,7 @@ def _load_dive_windows(root: Path) -> list[_DiveWindow]:
             else:
                 ended = now + timedelta(days=3650)
 
-        name = str(data.get("dive_name") or "").strip()
-        if not name:
-            cfg = str(data.get("configuration") or "").strip()
-            name = cfg or f.stem.replace("_", " ").title()
+        name = _dive_display_name(data, f)
 
         windows.append(
             _DiveWindow(stem=f.stem, start=start, end=ended, display_name=name)
@@ -236,11 +396,87 @@ def _match_dive_window(windows: list[_DiveWindow], t: datetime) -> _DiveWindow |
     return candidates[0]
 
 
+# Archived ArduPilot BIN logs are named ``<dive-slug>_<orig_num>.BIN`` by
+# services.binlog._dest_filename (e.g. ``8_17_pool_2_00000113.BIN``).
+_ARCHIVED_BIN_RE = re.compile(r"^(?P<slug>.+)_(?P<num>\d+)\.bin$", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class _BinLogIndex:
+    """Deterministic filename -> dive-name link for archived BIN logs.
+
+    ArduPilot BIN logs frequently carry a bogus mtime (the flight-controller
+    RTC is often unset), so timestamp-based dive matching fails and the files
+    show up as unlinked "System" data.  The archive step (services.binlog)
+    records the exact files it copied in each dive's ``bin_log_files`` and
+    names them ``<dive-slug>_<num>.BIN``, so the dive can be recovered from
+    the filename alone -- no clock required.
+    """
+
+    by_name: dict[str, str]
+    by_slug: dict[str, str]
+
+    def lookup(self, filename: str) -> str | None:
+        """Return the dive display name for a BIN filename, or None."""
+        hit = self.by_name.get(filename)
+        if hit:
+            return hit
+        m = _ARCHIVED_BIN_RE.match(filename)
+        if m:
+            return self.by_slug.get(m.group("slug").lower())
+        return None
+
+
+def _load_bin_log_index(root: Path) -> _BinLogIndex:
+    """Build a :class:`_BinLogIndex` from dives/dive_*.json records."""
+    ddir = root / "dives"
+    by_name: dict[str, str] = {}
+    by_slug: dict[str, str] = {}
+    if not ddir.is_dir():
+        return _BinLogIndex(by_name, by_slug)
+
+    for f in sorted(ddir.glob("dive_*.json")):
+        try:
+            data = json.loads(f.read_text())
+        except (json.JSONDecodeError, OSError):
+            continue
+        display = _dive_display_name(data, f)
+        # Primary: exact filenames the archiver actually wrote.
+        for entry in data.get("bin_log_files") or []:
+            base = Path(str(entry)).name
+            if base:
+                by_name[base] = display
+        # Fallback: reconstruct the slug the archiver would have used, so
+        # logs still link even if ``bin_log_files`` is missing/stale.
+        slug = slug_for_dive(data, f).lower()
+        if slug:
+            by_slug.setdefault(slug, display)
+
+    return _BinLogIndex(by_name, by_slug)
+
+
+def _bin_log_dive_name(
+    filename: str, content_kind: MediaType, bin_index: _BinLogIndex | None
+) -> str | None:
+    """Clock-free dive link for archived ArduPilot BIN logs.
+
+    Preferred over timestamp matching because BIN logs routinely carry a
+    bogus mtime; returns None for non-BIN files so they fall back to the
+    normal dive-window matching.
+    """
+    if bin_index is None or content_kind != MediaType.DATA:
+        return None
+    if not filename.lower().endswith(".bin"):
+        return None
+    return bin_index.lookup(filename)
+
+
 def _aggregate_media_paths(
     paths: Iterable[Path], windows: list[_DiveWindow]
 ) -> dict[str, tuple[int, int]]:
     """Count image/video files whose timestamps fall in dive windows."""
     result: dict[str, tuple[int, int]] = {w.stem: (0, 0) for w in windows}
+    seen_media: set[tuple[str, int]] = set()
     if not windows:
         return result
     for path in paths:
@@ -259,6 +495,11 @@ def _aggregate_media_paths(
         if wn is None:
             continue
         mt = _detect_media_type(path.name)
+        media_key = (path.name.lower(), st.st_size)
+        if mt in (MediaType.IMAGE, MediaType.VIDEO):
+            if media_key in seen_media:
+                continue
+            seen_media.add(media_key)
         img, vid = result[wn.stem]
         if mt == MediaType.IMAGE:
             result[wn.stem] = (img + 1, vid)
@@ -484,9 +725,27 @@ def build_dive_history_list(root: Path) -> list[DiveHistoryEntry]:
                 configuration=str(data.get("configuration") or ""),
                 bin_log_files=bin_log_rel,
                 bin_log_status=bin_log_status,
+                processing_state=_opt_str(data.get("processing_state")),
+                processing_finished_at=_parse_dt(data.get("processing_finished_at")),
+                processing_error=_opt_str(data.get("processing_error")),
             )
         )
     return entries
+
+
+def _opt_str(value: object) -> str | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    return value.strip()
+
+
+def _parse_dt(value: object) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
 
 
 def delete_dive_record_file(root: Path, dive_id: str) -> bool:
@@ -552,20 +811,22 @@ def _parse_datetime_from_filename(filename: str) -> datetime | None:
 
 
 def _effective_created_at(path: Path, mtime_ts: float) -> datetime:
-    """Use mtime when plausible; otherwise parse filename or clamp bogus mtimes.
+    """Prefer embedded capture time, then plausible mtime, then clamp.
 
     Some mounts (or flight-controller exports) report impossible mtimes (e.g. year 2073).
-    Recorder files embed the real time in the name.
+    Recorder files embed the real time in the name. Processed MP4s also get a
+    new, perfectly plausible mtime when ffmpeg runs on deck, so checking mtime
+    first incorrectly moves them outside the dive that created them.
     """
     lo, hi = _sane_bounds()
     mtime_dt = datetime.fromtimestamp(mtime_ts, tz=timezone.utc)
 
-    if lo <= mtime_dt <= hi:
-        return mtime_dt
-
     parsed = _parse_datetime_from_filename(path.name)
     if parsed is not None and lo <= parsed <= hi + timedelta(days=7):
         return parsed
+
+    if lo <= mtime_dt <= hi:
+        return mtime_dt
 
     if mtime_dt > hi:
         return hi
@@ -574,26 +835,59 @@ def _effective_created_at(path: Path, mtime_ts: float) -> datetime:
     return mtime_dt
 
 
+def _usb_layout_role(rel_under_mount: Path) -> tuple[str | None, bool]:
+    """Return ``(dive slug, is_vehicle_system)`` for a DORIS USB path.
+
+    ``DORIS/dives/<slug>/...`` is that dive's mission bundle.
+    ``DORIS/system/...`` holds vehicle diagnostics, not a dive product.
+    """
+    parts = rel_under_mount.parts
+    if len(parts) >= 2 and parts[0].lower() == "doris" and parts[1].lower() == "system":
+        return None, True
+    if len(parts) >= 3 and parts[0].lower() == "doris" and parts[1].lower() == "dives":
+        return parts[2], False
+    return None, False
+
+
 def _usb_file_to_media(
     full_path: Path,
     data_root: Path,
     dive_windows: list[_DiveWindow],
     mount_key: str,
     rel_under_mount: Path,
+    bin_index: _BinLogIndex | None = None,
 ) -> MediaFile:
     """Build a :class:`MediaFile` for a path on an external USB root."""
     stat = full_path.stat()
     eff = _effective_created_at(full_path, stat.st_mtime)
     eff_utc = eff if eff.tzinfo else eff.replace(tzinfo=timezone.utc)
     content_kind = _detect_media_type(full_path.name)
-    dive_name: str | None = None
+    bundle_slug, vehicle_system = _usb_layout_role(rel_under_mount)
+    fid = f"{USB_MEDIA_PREFIX}{mount_key}:{rel_under_mount.as_posix()}"
+    if vehicle_system:
+        return MediaFile(
+            id=fid,
+            filename=full_path.name,
+            media_type=MediaType.SYSTEM,
+            size_bytes=stat.st_size,
+            created_at=eff,
+            mission_id=f"usb:{mount_key}",
+            dive_name=None,
+            download_url=f"/api/v1/media/download?path={quote(fid, safe='')}",
+        )
+    dive_name = _bin_log_dive_name(full_path.name, content_kind, bin_index)
     media_type = content_kind
-    wn = _match_dive_window(dive_windows, eff_utc)
-    if wn:
-        dive_name = wn.display_name
+    if dive_name is None:
+        wn = _match_dive_window(dive_windows, eff_utc)
+        if wn:
+            dive_name = wn.display_name
+    if dive_name is None and bundle_slug:
+        if bin_index is not None:
+            dive_name = bin_index.by_slug.get(bundle_slug.lower())
+        if dive_name is None:
+            dive_name = bundle_slug
     if dive_name is None and content_kind == MediaType.DATA:
         media_type = MediaType.SYSTEM
-    fid = f"{USB_MEDIA_PREFIX}{mount_key}:{rel_under_mount.as_posix()}"
     return MediaFile(
         id=fid,
         filename=full_path.name,
@@ -607,7 +901,10 @@ def _usb_file_to_media(
 
 
 def _file_to_media(
-    path: Path, root: Path, dive_windows: list[_DiveWindow]
+    path: Path,
+    root: Path,
+    dive_windows: list[_DiveWindow],
+    bin_index: _BinLogIndex | None = None,
 ) -> MediaFile:
     """Convert a filesystem path to a MediaFile model."""
     stat = path.stat()
@@ -669,14 +966,17 @@ def _file_to_media(
             download_url=f"/api/v1/media/download/{rel}",
         )
 
+    bin_dive = _bin_log_dive_name(path.name, content_kind, bin_index)
     if top == RECORDER_DIR:
         wn = _match_dive_window(dive_windows, eff_utc)
-        dive_name = wn.display_name if wn else None
+        dive_name = bin_dive or (wn.display_name if wn else None)
         if dive_name is None and content_kind == MediaType.DATA:
             media_type = MediaType.SYSTEM
     else:
         wn = _match_dive_window(dive_windows, eff_utc)
-        if wn:
+        if bin_dive:
+            dive_name = bin_dive
+        elif wn:
             dive_name = wn.display_name
         elif len(parts) > 1:
             dive_name = parts[0]
@@ -748,19 +1048,31 @@ class StorageService:
         if not self.media_root.exists() and not self.media_root.is_symlink():
             self.media_root.mkdir(parents=True, exist_ok=True)
         self._dive_windows_cache: list[_DiveWindow] | None = None
+        self._bin_index_cache: _BinLogIndex | None = None
         self._dives_dir_mtime: float | None = None
 
-    def _get_dive_windows(self) -> list[_DiveWindow]:
+    def _refresh_dive_caches(self) -> None:
         ddir = self.root / "dives"
         mtime = ddir.stat().st_mtime if ddir.is_dir() else 0.0
         if (
             self._dive_windows_cache is not None
+            and self._bin_index_cache is not None
             and self._dives_dir_mtime == mtime
         ):
-            return self._dive_windows_cache
+            return
         self._dive_windows_cache = _load_dive_windows(self.root)
+        self._bin_index_cache = _load_bin_log_index(self.root)
         self._dives_dir_mtime = mtime
+
+    def _get_dive_windows(self) -> list[_DiveWindow]:
+        self._refresh_dive_caches()
+        assert self._dive_windows_cache is not None
         return self._dive_windows_cache
+
+    def _get_bin_log_index(self) -> _BinLogIndex:
+        self._refresh_dive_caches()
+        assert self._bin_index_cache is not None
+        return self._bin_index_cache
 
     async def get_media_files(
         self,
@@ -772,6 +1084,7 @@ class StorageService:
         """List media files from the recorder tree and from mounted USB volumes."""
         try:
             dive_windows = self._get_dive_windows()
+            bin_index = self._get_bin_log_index()
             files: list[MediaFile] = []
 
             def _append_if_matches(mf: MediaFile) -> None:
@@ -795,11 +1108,12 @@ class StorageService:
                             continue
                         rel = path.resolve().relative_to(base_r)
                         mf = _usb_file_to_media(
-                            path, self.root, dive_windows, mount_key, rel
+                            path, self.root, dive_windows, mount_key, rel, bin_index
                         )
                         _append_if_matches(mf)
                     except (FileNotFoundError, PermissionError, ValueError):
                         continue
+                files = _deduplicate_media_files(files, self.root)
                 files.sort(key=lambda f: f.created_at, reverse=True)
                 return files[offset : offset + limit]
 
@@ -820,7 +1134,9 @@ class StorageService:
                         ext = path.suffix.lstrip(".").lower()
                         if ext not in ALL_EXTENSIONS:
                             continue
-                        mf = _file_to_media(path, self.root, dive_windows)
+                        mf = _file_to_media(
+                            path, self.root, dive_windows, bin_index
+                        )
                         _append_if_matches(mf)
                     except (FileNotFoundError, PermissionError):
                         continue
@@ -838,7 +1154,9 @@ class StorageService:
                             ext = path.suffix.lstrip(".").lower()
                             if ext not in ALL_EXTENSIONS:
                                 continue
-                            mf = _file_to_media(path, self.root, dive_windows)
+                            mf = _file_to_media(
+                                path, self.root, dive_windows, bin_index
+                            )
                             _append_if_matches(mf)
                         except (FileNotFoundError, PermissionError):
                             continue
@@ -858,12 +1176,18 @@ class StorageService:
                                 continue
                             rel = path.resolve().relative_to(base_r)
                             mf = _usb_file_to_media(
-                                path, self.root, dive_windows, mount_key, rel
+                                path,
+                                self.root,
+                                dive_windows,
+                                mount_key,
+                                rel,
+                                bin_index,
                             )
                             _append_if_matches(mf)
                         except (FileNotFoundError, PermissionError, ValueError):
                             continue
 
+            files = _deduplicate_media_files(files, self.root)
             files.sort(key=lambda f: f.created_at, reverse=True)
 
             return files[offset : offset + limit]
@@ -989,6 +1313,7 @@ class StorageService:
         ok = delete_dive_record_file(self.root, dive_id)
         if ok:
             self._dive_windows_cache = None
+            self._bin_index_cache = None
             self._dives_dir_mtime = None
         return ok
 
@@ -1014,6 +1339,26 @@ class StorageService:
         except Exception as e:
             logger.warning(f"Failed to delete file '{file_path}': {e}")
             raise
+
+    async def delete_logical_file(self, file_path: str) -> bool:
+        """Delete every distinct physical copy represented by a media row."""
+        files = await self.get_media_files(limit=2**31 - 1)
+        media = next(
+            (
+                candidate
+                for candidate in files
+                if candidate.id == file_path or file_path in candidate.backing_ids
+            ),
+            None,
+        )
+        if media is None:
+            return await self.delete_file(file_path)
+
+        deleted = False
+        for backing_id in media.backing_ids:
+            if await self.delete_file(backing_id):
+                deleted = True
+        return deleted
 
     async def get_sync_status(self) -> SyncStatus:
         """Get sync status (placeholder)."""
@@ -1091,6 +1436,98 @@ class StorageService:
         path.unlink()
         logger.info(f"Configuration deleted: {name}")
         return True
+
+    # ── Camera preset management ────────────────────────────────
+    #
+    # Presets are stored one JSON file per preset under
+    # ``DATA_ROOT/userdata/camera_presets/<slug>.json``.  ``userdata`` is the
+    # BlueOS bind mount (host ``/usr/blueos/userdata``), so presets survive not
+    # just reboots but also extension updates/reinstalls -- unlike the old
+    # ``DATA_ROOT/camera_presets`` location, which lived in the container's
+    # ephemeral layer.  The active-preset pointer lives in ``_active.json`` in
+    # the same dir; underscore-prefixed files are skipped by the listing so the
+    # pointer is never mistaken for a preset.
+
+    @property
+    def _presets_dir(self) -> Path:
+        d = self.root / "userdata" / "camera_presets"
+        d.mkdir(parents=True, exist_ok=True)
+        _migrate_legacy_camera_presets(self.root, d)
+        return d
+
+    @property
+    def _active_preset_path(self) -> Path:
+        return self._presets_dir / "_active.json"
+
+    async def save_camera_preset(self, preset: CameraPreset) -> CameraPreset:
+        """Persist a camera preset as JSON (camera-native keys via by_alias)."""
+        preset.updated_at = datetime.now(timezone.utc)
+        path = self._presets_dir / f"{self._slug(preset.name)}.json"
+        path.write_text(preset.model_dump_json(indent=2, by_alias=True))
+        logger.info(f"Camera preset saved: {preset.name} -> {path}")
+        return preset
+
+    async def load_camera_preset(self, name: str) -> CameraPreset | None:
+        """Load a camera preset by name."""
+        path = self._presets_dir / f"{self._slug(name)}.json"
+        if not path.is_file():
+            return None
+        try:
+            return CameraPreset.model_validate_json(path.read_text())
+        except Exception as e:
+            logger.warning(f"Failed to parse camera preset '{name}': {e}")
+            return None
+
+    async def list_camera_presets(self) -> list[CameraPresetSummary]:
+        """Return a summary list of all saved camera presets."""
+        summaries: list[CameraPresetSummary] = []
+        for path in sorted(self._presets_dir.glob("*.json")):
+            if path.name.startswith("_"):
+                continue
+            try:
+                data = json.loads(path.read_text())
+                now = datetime.now(timezone.utc).isoformat()
+                summaries.append(
+                    CameraPresetSummary(
+                        name=data["name"],
+                        camera_model=data.get("camera_model", "radcam"),
+                        created_at=data.get("created_at", now),
+                        updated_at=data.get("updated_at", now),
+                    )
+                )
+            except Exception as e:
+                logger.warning(f"Skipping invalid preset file {path.name}: {e}")
+        return summaries
+
+    async def delete_camera_preset(self, name: str) -> bool:
+        """Delete a camera preset by name; clears the active pointer if it matched."""
+        path = self._presets_dir / f"{self._slug(name)}.json"
+        if not path.is_file():
+            return False
+        path.unlink()
+        active = await self.get_active_preset()
+        if active.name and self._slug(active.name) == self._slug(name):
+            await self.set_active_preset(None)
+        logger.info(f"Camera preset deleted: {name}")
+        return True
+
+    async def get_active_preset(self) -> ActivePreset:
+        """Read the active-preset pointer (name may be ``None``)."""
+        path = self._active_preset_path
+        if not path.is_file():
+            return ActivePreset(name=None)
+        try:
+            return ActivePreset.model_validate_json(path.read_text())
+        except Exception as e:
+            logger.warning(f"Failed to parse active preset pointer: {e}")
+            return ActivePreset(name=None)
+
+    async def set_active_preset(self, name: str | None) -> ActivePreset:
+        """Set (or clear when ``None``) the active-preset pointer."""
+        active = ActivePreset(name=name, updated_at=datetime.now(timezone.utc))
+        self._active_preset_path.write_text(active.model_dump_json(indent=2))
+        logger.info(f"Active camera preset set to: {name!r}")
+        return active
 
     async def close(self) -> None:
         """Nothing to close for filesystem access."""

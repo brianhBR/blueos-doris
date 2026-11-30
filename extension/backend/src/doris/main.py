@@ -9,12 +9,17 @@ from robyn.openapi import Contact, OpenAPI, OpenAPIInfo
 
 from .config import settings
 from .services.network import get_network_service
-from .services.persistent_log import setup_persistent_logging, start_dmesg_capture
+from .services.persistent_log import (
+    setup_persistent_logging,
+    start_dmesg_capture,
+    start_power_capture,
+)
 from .routes import (
     register_arming_routes,
     register_artemis_routes,
     register_attitude_routes,
     register_blueos_routes,
+    register_camera_routes,
     register_configuration_routes,
     register_dive_routes,
     register_frame_routes,
@@ -28,14 +33,18 @@ from .routes import (
     register_system_routes,
 )
 from .services import ip_camera_recorder
+from .services.agt_serial import reconcile_agt_serial
+from .services.camera_presets import apply_active_preset_best_effort
+from .services.dive_records import find_latest_active_dive_record
 from .services.external_storage import start_external_storage_setup
-from .services.storage import DATA_ROOT
-from .services.usb_storage import start_usb_storage_probe
 from .services.frame import FrameService
-from .services.mdns import restart_avahi, setup_doris_local, start_hotspot_dns
 from .services.hotspot_radio import setup_hotspot_radio
-from .services.wifi_driver import setup_wifi_driver
+from .services.mdns import restart_avahi, setup_doris_local, start_hotspot_dns
+from .services.safe_surface import safe_surface_service
+from .services.storage import DATA_ROOT
 from .services.timesync import timesync_service
+from .services.usb_storage import start_usb_storage_probe
+from .services.wifi_driver import setup_wifi_driver
 from .utils import deploy_artemis_svl, deploy_lua_scripts, disable_usb_autosuspend, restart_firmware
 
 
@@ -127,6 +136,7 @@ def create_app() -> Robyn:
     register_mission_routes(app)
     register_media_routes(app)
     register_configuration_routes(app)
+    register_camera_routes(app)
     register_dive_routes(app)
     register_frame_routes(app)
     register_arming_routes(app)
@@ -159,6 +169,16 @@ def create_app() -> Robyn:
             await setup_hotspot_radio()
         except Exception as e:
             logger.warning("Hotspot radio setup skipped: %s", e)
+
+        # Runs before the frame apply because writing the serial configuration
+        # restarts the autopilot, which would cut a param sweep in half.
+        try:
+            dive_active = (
+                find_latest_active_dive_record(DATA_ROOT / "dives") is not None
+            )
+            await reconcile_agt_serial(dive_in_progress=dive_active)
+        except Exception as e:
+            logger.warning("AGT serial port check skipped: %s", e)
 
         frame_service = FrameService()
         try:
@@ -210,7 +230,9 @@ def create_app() -> Robyn:
             logger.warning("USB storage probe skipped: %s", e)
 
         timesync_service.start_background_sync()
+        safe_surface_service.start()
         start_dmesg_capture()
+        start_power_capture()
 
         # Pre-warm GStreamer so the first dive recording doesn't pay the
         # one-time ~4 s Gst.init() plugin-registry scan at bottom
@@ -221,6 +243,15 @@ def create_app() -> Robyn:
             asyncio.get_event_loop().run_in_executor(None, ip_camera_recorder.prewarm)
         except Exception as e:
             logger.warning("GStreamer prewarm scheduling skipped: %s", e)
+
+        # Re-apply the active camera preset once the camera/manager have had
+        # time to come up.  Best-effort and off the critical path: a missing
+        # camera or an uninstalled br4kcam-manager just logs and moves on.
+        async def _apply_active_camera_preset() -> None:
+            await asyncio.sleep(15)
+            await apply_active_preset_best_effort(logger)
+
+        asyncio.get_event_loop().create_task(_apply_active_camera_preset())
 
         logger.info("DORIS backend startup complete")
         asyncio.get_event_loop().create_task(_restart_autopilot(logger))

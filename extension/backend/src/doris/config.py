@@ -12,6 +12,10 @@ class Settings(BaseSettings):
     host: str = "0.0.0.0"
     port: int = 8095
     debug: bool = False
+    # Mission completion powers off the payload by default. Operators can
+    # persistently suppress the ACK/cutoff from the AGT sensor panel while
+    # bench testing; this environment setting remains the deployment default.
+    agt_shutdown_enabled: bool = True
 
     # BlueOS settings - defaults to host.docker.internal for Docker
     # When running as BlueOS extension, use host.docker.internal to access BlueOS services
@@ -38,9 +42,31 @@ class Settings(BaseSettings):
     nmea_injector_port: int = 2748
     recorder_extractor_port: int = 9150
 
+    # RadCam manager ("4K Cam Manager") extension. It listens on 8080 inside
+    # its own container and BlueOS publishes it on a *random* host port, so a
+    # direct host.docker.internal:<port> is not stable. Instead reach it via
+    # the blueos-core nginx reverse proxy, which exposes every extension at a
+    # fixed path on port 80 and rewrites the upstream port on each restart:
+    #     http://host.docker.internal/extensionv2/<slug>/...
+    # The slug is the extension name with non-alphanumerics stripped. Blue
+    # Robotics ships this as the "4K Cam Manager" extension, whose BlueOS
+    # slug is ``4kcammanager`` (verified on-vehicle:
+    # ``http://host.docker.internal/extensionv2/4kcammanager/v1/camera/list``).
+    # Update ``br4kcam_extension_slug`` (or set DORIS_BR4KCAM_URL outright) if
+    # the extension is renamed or a fork uses a different slug.
+    br4kcam_extension_slug: str = os.environ.get("DORIS_BR4KCAM_SLUG", "4kcammanager")
+    br4kcam_url: str = os.environ.get("DORIS_BR4KCAM_URL", "")
+
     # IP camera recorder (RTSP -> segmented MPEG-TS via gst-launch; URL is hardcoded in service)
     ipcam_recordings_subdir: str = "userdata/ipcam_recordings"
     ipcam_segment_seconds_default: int = 1800
+
+    # RadCam Spy extension logs, collected into the per-dive USB bundle by the
+    # post-dive processing job.  The bind mount is optional and read-only; when
+    # it is absent we fall back to that extension's HTTP API, which only
+    # answers while it is running.
+    radcam_spy_port: int = 9850
+    radcam_spy_logs_dir: str = "/tmp/storage/radcam_spy/logs"
 
     # Removable USB for RTSP segments (same idea as BlueOS_videorecorder DropCam usb_storage)
     usb_mount_point: str = "/mnt/usb"
@@ -137,6 +163,24 @@ class BlueOSServices:
     @property
     def recorder_extractor(self) -> str:
         return self._url(settings.recorder_extractor_port)
+
+    @property
+    def radcam_spy(self) -> str:
+        return self._url(settings.radcam_spy_port)
+
+    @property
+    def br4kcam(self) -> str:
+        """Base URL of the RadCam manager extension REST API.
+
+        Prefers the explicit DORIS_BR4KCAM_URL override; otherwise routes
+        through the blueos-core nginx extension proxy at
+        ``<blueos_address>/extensionv2/<slug>`` (port 80), which is stable
+        across manager restarts.
+        """
+        if settings.br4kcam_url:
+            return settings.br4kcam_url.rstrip("/")
+        base = settings.blueos_address.rstrip("/")
+        return f"{base}/extensionv2/{settings.br4kcam_extension_slug}"
 
 
 blueos_services = BlueOSServices()
