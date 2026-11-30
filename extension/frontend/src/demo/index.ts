@@ -46,9 +46,41 @@ function installBanner(): void {
   document.body.appendChild(badge)
 }
 
+/**
+ * Preset and media downloads navigate an `<a href="/api/v1/...">` instead of
+ * calling fetch, which would leave GitHub Pages with a 404. Catch those
+ * clicks and download whatever the mock returns.
+ */
+function installDownloadProxy(): void {
+  document.addEventListener('click', event => {
+    const target = event.target
+    if (!(target instanceof Element)) return
+    const anchor = target.closest('a')
+    if (!anchor) return
+    const href = anchor.getAttribute('href') ?? ''
+    if (!href.includes('/api/v1/')) return
+    event.preventDefault()
+    void (async () => {
+      const response = await fetch(href)
+      const blob = await response.blob()
+      const url = URL.createObjectURL(blob)
+      const download = document.createElement('a')
+      const header = response.headers.get('Content-Disposition') ?? ''
+      const named = /filename="?([^"]+)"?/.exec(header)?.[1]
+      download.href = url
+      download.download = anchor.getAttribute('download') || named || 'download'
+      document.body.appendChild(download)
+      download.click()
+      download.remove()
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+    })()
+  })
+}
+
 export function installDemoMode(): void {
   installApiMock()
   installAttitudeMock()
+  installDownloadProxy()
 
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', installBanner, { once: true })

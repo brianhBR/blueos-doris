@@ -41,13 +41,13 @@ function record(method, path, file, target = calls) {
   target.get(key).add(relative(root, file))
 }
 
-const helperMethod = { fetchApi: 'GET', postApi: 'POST', deleteApi: 'DELETE' }
+const helperMethod = { fetchApi: 'GET', postApi: 'POST', putApi: 'PUT', deleteApi: 'DELETE' }
 
 for (const file of files) {
   const src = readFileSync(file, 'utf8')
 
-  // fetchApi<T>('/x') | postApi<T>(`/x`) | deleteApi<T>('/x')
-  for (const m of src.matchAll(/\b(fetchApi|postApi|deleteApi)\s*(?:<[^>]*>)?\s*\(\s*[`'"]([^`'"]+)[`'"]/g)) {
+  // fetchApi<T>('/x') | postApi<T>(`/x`) | putApi<T>('/x') | deleteApi<T>('/x')
+  for (const m of src.matchAll(/\b(fetchApi|postApi|putApi|deleteApi)\s*(?:<[^>]*>)?\s*\(\s*[`'"]([^`'"]+)[`'"]/g)) {
     record(helperMethod[m[1]], m[2], file)
   }
 

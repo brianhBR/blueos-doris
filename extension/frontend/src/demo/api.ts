@@ -26,13 +26,171 @@ interface Route {
 const API_PREFIX = '/api/v1'
 
 /** Mutable slices so the demo responds to the reviewer's own actions. */
+const USB_PROCESSING_STEPS = new Set([
+  'binlogs', 'mcap', 'csv', 'media', 'record', 'verify_usb', 'flush',
+])
+
+interface ProcessingStepState {
+  key: string
+  label: string
+  status: 'pending' | 'running' | 'done' | 'skipped' | 'failed'
+  detail: string
+}
+
+interface ProcessingRun {
+  session_id: string
+  dive_id: string
+  started_at: string
+  finished_at: string | null
+  steps: ProcessingStepState[]
+  lines: string[]
+  done: boolean
+  success: boolean
+  error: string | null
+}
+
 const state = {
   notifications: f.notifications.map(n => ({ ...n })),
   notificationSettings: { ...f.notificationSettings },
   configurations: f.configurations.map(c => ({ ...c })),
+  dives: f.diveHistory.map(d => ({ ...d })),
   wlan: { ...f.wlanState },
   lightBrightness: 0,
   ipcamRecording: false,
+  benchMode: false,
+  cameraSettings: structuredClone(f.cameraSettingsBundle),
+  presets: f.cameraPresets.map(p => structuredClone(p)),
+  activePreset: 'Reef daylight' as string | null,
+  activePresetUpdated: f.minutesAgo(2),
+  processing: null as ProcessingRun | null,
+}
+
+function presetSummary(preset: (typeof state.presets)[number]) {
+  return {
+    name: preset.name,
+    camera_model: preset.camera_model ?? 'radcam',
+    created_at: preset.created_at ?? new Date().toISOString(),
+    updated_at: preset.updated_at ?? new Date().toISOString(),
+  }
+}
+
+function findPreset(name: string) {
+  return state.presets.find(p => p.name === name)
+}
+
+function activePresetPayload() {
+  return { name: state.activePreset, updated_at: state.activePresetUpdated }
+}
+
+function shutdownPolicy() {
+  return {
+    bench_mode: state.benchMode,
+    automatic_payload_shutdown: !state.benchMode,
+  }
+}
+
+function safeSurfacePayload() {
+  return {
+    ...f.safeSurfaceStatus,
+    protocol: {
+      ...f.safeSurfaceStatus.protocol,
+      bench_mode: state.benchMode,
+      shutdown_enabled: !state.benchMode,
+    },
+  }
+}
+
+function demoReceipt(body: Record<string, unknown>) {
+  const label = (name: string, value: string) => `${name.padEnd(32)}${value}`
+  const loaded = new Date().toISOString().replace('T', ' ').slice(0, 19) + ' UTC'
+  const depth = String(body.estimated_depth ?? '').trim() || '—'
+  const receipt = [
+    'DORIS dive receipt',
+    '',
+    label('Dive name', String(body.dive_name ?? 'Demo dive')),
+    label('Username', String(body.username ?? 'operator')),
+    label('Configuration', String(body.configuration ?? 'configuration')),
+    label('Estimated depth', `${depth} m`),
+    label('Loaded', loaded),
+    label('Profile', String(f.diveMission.profile_id)),
+    '',
+    'Simulated receipt. No mission was loaded on a vehicle.',
+    '',
+  ].join('\n')
+  return { receipt, receipt_filename: 'dive_demo_receipt.txt' }
+}
+
+function startProcessing(diveId: string): ProcessingRun {
+  const run: ProcessingRun = {
+    session_id: `demo-${Date.now()}`,
+    dive_id: diveId,
+    started_at: new Date().toISOString(),
+    finished_at: null,
+    steps: f.processingSteps.map(step => ({
+      key: step.key,
+      label: step.label,
+      status: 'pending',
+      detail: '',
+    })),
+    lines: [`Processing ${diveId}`],
+    done: false,
+    success: false,
+    error: null,
+  }
+  state.processing = run
+  return run
+}
+
+/** One step per poll, so the progress panel is visible. USB steps skip. */
+function advanceProcessing(): void {
+  const run = state.processing
+  if (!run || run.done) return
+  const current = run.steps.find(step => step.status === 'running')
+  if (current) {
+    const skipped = USB_PROCESSING_STEPS.has(current.key)
+    current.status = skipped ? 'skipped' : 'done'
+    current.detail = skipped ? 'No USB stick in demo' : 'Done'
+    run.lines.push(`${current.label}: ${current.detail}`)
+  }
+  const next = run.steps.find(step => step.status === 'pending')
+  if (next) {
+    next.status = 'running'
+    run.lines.push(`${next.label}…`)
+    return
+  }
+  run.done = true
+  run.success = true
+  run.finished_at = new Date().toISOString()
+  run.lines.push('Processing finished. USB steps were skipped; demo has no stick.')
+  const dive = state.dives.find(item => item.id === run.dive_id)
+  if (dive) {
+    dive.processing_state = 'complete'
+    dive.processing_finished_at = run.finished_at
+    dive.processing_error = null
+  }
+}
+
+function processingStatus(url: URL) {
+  advanceProcessing()
+  const run = state.processing
+  const requested = url.searchParams.get('session_id')
+  if (!run || (requested && requested !== run.session_id)) return { session: null }
+  const fromLine = Number(url.searchParams.get('from_line') || '0') || 0
+  return {
+    session: {
+      session_id: run.session_id,
+      dive_id: run.dive_id,
+      steps: run.steps,
+      started_at: run.started_at,
+      finished_at: run.finished_at,
+      done: run.done,
+      success: run.success,
+      error: run.error,
+      safe_to_remove_usb: run.done,
+      lines: run.lines.slice(Math.max(0, fromLine)),
+      total_lines: run.lines.length,
+    },
+  }
 }
 
 function jsonBody(init: RequestInit): Record<string, unknown> {
@@ -153,10 +311,58 @@ const routes: Route[] = [
   // ── Dive ──
   { method: 'GET', pattern: /^\/dive\/status$/, handler: () => f.diveStatus },
   { method: 'GET', pattern: /^\/dive\/mission$/, handler: () => ({ mission: f.diveMission }) },
-  { method: 'GET', pattern: /^\/dive\/history$/, handler: () => f.diveHistory },
+  { method: 'GET', pattern: /^\/dive\/history$/, handler: () => state.dives },
   { method: 'DELETE', pattern: /^\/dive\/history\/[^/]+$/, handler: () => ({ success: true }) },
-  { method: 'POST', pattern: /^\/dive\/start$/, handler: () => ({ success: true, message: 'Dive armed (demo)' }) },
-  { method: 'POST', pattern: /^\/dive\/stop$/, handler: () => ({ success: true, message: 'Dive stopped (demo)' }) },
+  {
+    method: 'POST',
+    pattern: /^\/dive\/history\/([^/]+)\/process$/,
+    handler: ({ match }) => {
+      const diveId = decodeURIComponent(match[1])
+      if (state.processing && !state.processing.done) {
+        return new Response(
+          JSON.stringify({ error: `Already processing ${state.processing.dive_id}` }),
+          { status: 409, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      const run = startProcessing(diveId)
+      return { session_id: run.session_id, dive_id: diveId }
+    },
+  },
+  { method: 'GET', pattern: /^\/dive\/process\/status$/, handler: ({ url }) => processingStatus(url) },
+  {
+    method: 'POST',
+    pattern: /^\/dive\/start$/,
+    handler: ({ init }) => {
+      const body = jsonBody(init)
+      f.diveStatus.active = true
+      f.diveStatus.value = 1
+      f.diveStatus.doris_script_state = 0
+      f.diveStatus.doris_script_state_name = 'MISSION_START'
+      f.diveMission.status = 'active'
+      if (typeof body.configuration === 'string' && body.configuration) {
+        f.diveMission.configuration_name = body.configuration
+      }
+      return {
+        success: true,
+        message: 'Dive armed (demo)',
+        dive_file: 'dives/dive_demo.json',
+        profile_id: f.diveMission.profile_id,
+        ...demoReceipt(body),
+      }
+    },
+  },
+  {
+    method: 'POST',
+    pattern: /^\/dive\/stop$/,
+    handler: () => {
+      f.diveStatus.active = false
+      f.diveStatus.value = 0
+      f.diveStatus.doris_script_state = -1
+      f.diveStatus.doris_script_state_name = 'CONFIG'
+      f.diveMission.status = 'pending'
+      return { success: true, message: 'Dive stopped (demo)' }
+    },
+  },
   { method: 'POST', pattern: /^\/dive\/sitl\/simulate_drop$/, handler: () => ({ success: true, message: 'Simulated drop (demo)' }) },
   { method: 'GET', pattern: /^\/vehicle\/arming$/, handler: () => f.armingStatus },
 
@@ -267,6 +473,21 @@ const routes: Route[] = [
   // ── Artemis ──
   { method: 'GET', pattern: /^\/artemis\/ports$/, handler: () => f.serialPorts },
   { method: 'POST', pattern: /^\/artemis\/firmware\/upload$/, handler: () => ({ path: '/tmp/demo-firmware.bin', size_bytes: 262_144 }) },
+  { method: 'GET', pattern: /^\/artemis\/shutdown-policy$/, handler: () => shutdownPolicy() },
+  {
+    method: 'PUT',
+    pattern: /^\/artemis\/shutdown-policy$/,
+    handler: ({ init }) => {
+      state.benchMode = Boolean(jsonBody(init).bench_mode)
+      return shutdownPolicy()
+    },
+  },
+  { method: 'GET', pattern: /^\/safe-surface\/status$/, handler: () => safeSurfacePayload() },
+  {
+    method: 'POST',
+    pattern: /^\/release\/test$/,
+    handler: ({ init }) => ({ success: true, active: Boolean(jsonBody(init).active) }),
+  },
   { method: 'POST', pattern: /^\/artemis\/flash$/, handler: () => ({ success: false, message: 'Firmware flashing is disabled in demo mode' }) },
   {
     method: 'GET',
@@ -284,8 +505,282 @@ const routes: Route[] = [
   // ── Tracker ──
   { method: 'GET', pattern: /^\/tracker\/gps$/, handler: () => f.trackerGps },
   { method: 'GET', pattern: /^\/tracker\/iridium-status$/, handler: () => f.trackerIridiumStatus },
-  { method: 'POST', pattern: /^\/tracker\/iridium-test$/, handler: () => ({ success: true, message: 'Test message queued (demo)' }) },
-  { method: 'POST', pattern: /^\/tracker\/debug$/, handler: () => ({ success: true, message: 'AGT_DEBUG sent (demo)' }) },
+  {
+    method: 'POST',
+    pattern: /^\/tracker\/iridium-test$/,
+    handler: () => ({ accepted: true, latest_id: 3 }),
+  },
+  {
+    method: 'POST',
+    pattern: /^\/tracker\/debug$/,
+    handler: () => ({ accepted: true, latest_id: 0 }),
+  },
+
+  // ── Camera settings and presets ──
+  { method: 'GET', pattern: /^\/camera\/settings$/, handler: () => state.cameraSettings },
+  {
+    method: 'POST',
+    pattern: /^\/camera\/settings$/,
+    handler: ({ init }) => {
+      const body = jsonBody(init)
+      const merge = (key: 'video' | 'base' | 'advanced') => {
+        const patch = body[key]
+        if (patch && typeof patch === 'object') {
+          Object.assign(state.cameraSettings[key], patch)
+        }
+      }
+      merge('video')
+      merge('base')
+      merge('advanced')
+      return state.cameraSettings
+    },
+  },
+  { method: 'POST', pattern: /^\/camera\/settings\/recommended$/, handler: () => ({ success: true, result: {} }) },
+  { method: 'POST', pattern: /^\/camera\/restart$/, handler: () => ({ success: true, result: { message: 'Camera restart requested (demo)' } }) },
+  { method: 'GET', pattern: /^\/camera\/presets$/, handler: () => state.presets.map(presetSummary) },
+  { method: 'GET', pattern: /^\/camera\/active-preset$/, handler: () => activePresetPayload() },
+  {
+    method: 'PUT',
+    pattern: /^\/camera\/active-preset$/,
+    handler: ({ init }) => {
+      const name = jsonBody(init).name
+      state.activePreset = typeof name === 'string' && name.trim() ? name.trim() : null
+      state.activePresetUpdated = new Date().toISOString()
+      return activePresetPayload()
+    },
+  },
+  {
+    method: 'POST',
+    pattern: /^\/camera\/presets\/import$/,
+    handler: ({ init }) => {
+      const body = jsonBody(init)
+      const name = String(body.name ?? '').trim()
+      if (!name) return { error: 'Missing preset name' }
+      const now = new Date().toISOString()
+      const saved = {
+        ...structuredClone(f.cameraSettingsBundle),
+        ...body,
+        name,
+        camera_model: 'radcam',
+        created_at: now,
+        updated_at: now,
+      }
+      const existing = state.presets.findIndex(preset => preset.name === name)
+      if (existing >= 0) state.presets[existing] = saved
+      else state.presets.push(saved)
+      return saved
+    },
+  },
+  {
+    method: 'POST',
+    pattern: /^\/camera\/presets\/([^/]+)\/apply$/,
+    handler: ({ match }) => {
+      const preset = findPreset(decodeURIComponent(match[1]))
+      if (!preset) return { error: 'Preset not found' }
+      state.cameraSettings = {
+        video: { ...preset.video },
+        base: { ...preset.base },
+        advanced: { ...preset.advanced },
+      }
+      return state.cameraSettings
+    },
+  },
+  {
+    method: 'PUT',
+    pattern: /^\/camera\/presets\/([^/]+)$/,
+    handler: ({ match, init }) => {
+      const name = decodeURIComponent(match[1])
+      const body = jsonBody(init)
+      const now = new Date().toISOString()
+      const current = findPreset(name)
+      const saved = {
+        ...(current ?? structuredClone(f.cameraSettingsBundle)),
+        ...body,
+        name,
+        video: { ...(current?.video ?? {}), ...(body.video as object ?? {}) },
+        base: { ...(current?.base ?? {}), ...(body.base as object ?? {}) },
+        advanced: { ...(current?.advanced ?? {}), ...(body.advanced as object ?? {}) },
+        updated_at: now,
+        created_at: current?.created_at ?? now,
+        camera_model: current?.camera_model ?? 'radcam',
+      }
+      const existing = state.presets.findIndex(preset => preset.name === name)
+      if (existing >= 0) state.presets[existing] = saved
+      else state.presets.push(saved)
+      return saved
+    },
+  },
+  {
+    method: 'DELETE',
+    pattern: /^\/camera\/presets\/([^/]+)$/,
+    handler: ({ match }) => {
+      const name = decodeURIComponent(match[1])
+      state.presets = state.presets.filter(preset => preset.name !== name)
+      if (state.activePreset === name) state.activePreset = null
+      return { success: true }
+    },
+  },
+  {
+    method: 'GET',
+    pattern: /^\/camera\/presets\/([^/]+)$/,
+    handler: ({ match }) => findPreset(decodeURIComponent(match[1])) ?? { error: 'Preset not found' },
+  },
+  {
+    method: 'POST',
+    pattern: /^\/camera\/presets$/,
+    handler: ({ init }) => {
+      const body = jsonBody(init)
+      const name = String(body.name ?? '').trim() || 'Untitled preset'
+      const now = new Date().toISOString()
+      const source = body.snapshot ? state.cameraSettings : body
+      const saved = {
+        video: { ...state.cameraSettings.video, ...(source.video as object ?? {}) },
+        base: { ...state.cameraSettings.base, ...(source.base as object ?? {}) },
+        advanced: { ...state.cameraSettings.advanced, ...(source.advanced as object ?? {}) },
+        name,
+        camera_model: 'radcam',
+        created_at: now,
+        updated_at: now,
+      }
+      const existing = state.presets.findIndex(preset => preset.name === name)
+      if (existing >= 0) state.presets[existing] = saved
+      else state.presets.push(saved)
+      return saved
+    },
+  },
+
+  // ── Camera settings and presets ──
+  { method: 'GET', pattern: /^\/camera\/settings$/, handler: () => state.cameraSettings },
+  {
+    method: 'POST',
+    pattern: /^\/camera\/settings$/,
+    handler: ({ init }) => {
+      const body = jsonBody(init)
+      const merge = (key: 'video' | 'base' | 'advanced') => {
+        const patch = body[key]
+        if (patch && typeof patch === 'object') {
+          Object.assign(state.cameraSettings[key], patch)
+        }
+      }
+      merge('video')
+      merge('base')
+      merge('advanced')
+      return state.cameraSettings
+    },
+  },
+  { method: 'POST', pattern: /^\/camera\/settings\/recommended$/, handler: () => ({ success: true, result: {} }) },
+  { method: 'POST', pattern: /^\/camera\/restart$/, handler: () => ({ success: true, result: { message: 'Camera restart requested (demo)' } }) },
+  { method: 'GET', pattern: /^\/camera\/presets$/, handler: () => state.presets.map(presetSummary) },
+  { method: 'GET', pattern: /^\/camera\/active-preset$/, handler: () => activePresetPayload() },
+  {
+    method: 'PUT',
+    pattern: /^\/camera\/active-preset$/,
+    handler: ({ init }) => {
+      const name = jsonBody(init).name
+      state.activePreset = typeof name === 'string' && name.trim() ? name.trim() : null
+      state.activePresetUpdated = new Date().toISOString()
+      return activePresetPayload()
+    },
+  },
+  {
+    method: 'POST',
+    pattern: /^\/camera\/presets\/import$/,
+    handler: ({ init }) => {
+      const body = jsonBody(init)
+      const name = String(body.name ?? '').trim()
+      if (!name) return { error: 'Missing preset name' }
+      const now = new Date().toISOString()
+      const saved = {
+        ...structuredClone(f.cameraSettingsBundle),
+        ...body,
+        name,
+        camera_model: 'radcam',
+        created_at: now,
+        updated_at: now,
+      }
+      const existing = state.presets.findIndex(preset => preset.name === name)
+      if (existing >= 0) state.presets[existing] = saved
+      else state.presets.push(saved)
+      return saved
+    },
+  },
+  {
+    method: 'POST',
+    pattern: /^\/camera\/presets\/([^/]+)\/apply$/,
+    handler: ({ match }) => {
+      const preset = findPreset(decodeURIComponent(match[1]))
+      if (!preset) return { error: 'Preset not found' }
+      state.cameraSettings = {
+        video: { ...preset.video },
+        base: { ...preset.base },
+        advanced: { ...preset.advanced },
+      }
+      return state.cameraSettings
+    },
+  },
+  {
+    method: 'PUT',
+    pattern: /^\/camera\/presets\/([^/]+)$/,
+    handler: ({ match, init }) => {
+      const name = decodeURIComponent(match[1])
+      const body = jsonBody(init)
+      const now = new Date().toISOString()
+      const current = findPreset(name)
+      const saved = {
+        ...(current ?? structuredClone(f.cameraSettingsBundle)),
+        ...body,
+        name,
+        video: { ...(current?.video ?? {}), ...(body.video as object ?? {}) },
+        base: { ...(current?.base ?? {}), ...(body.base as object ?? {}) },
+        advanced: { ...(current?.advanced ?? {}), ...(body.advanced as object ?? {}) },
+        updated_at: now,
+        created_at: current?.created_at ?? now,
+        camera_model: current?.camera_model ?? 'radcam',
+      }
+      const existing = state.presets.findIndex(preset => preset.name === name)
+      if (existing >= 0) state.presets[existing] = saved
+      else state.presets.push(saved)
+      return saved
+    },
+  },
+  {
+    method: 'DELETE',
+    pattern: /^\/camera\/presets\/([^/]+)$/,
+    handler: ({ match }) => {
+      const name = decodeURIComponent(match[1])
+      state.presets = state.presets.filter(preset => preset.name !== name)
+      if (state.activePreset === name) state.activePreset = null
+      return { success: true }
+    },
+  },
+  {
+    method: 'GET',
+    pattern: /^\/camera\/presets\/([^/]+)$/,
+    handler: ({ match }) => findPreset(decodeURIComponent(match[1])) ?? { error: 'Preset not found' },
+  },
+  {
+    method: 'POST',
+    pattern: /^\/camera\/presets$/,
+    handler: ({ init }) => {
+      const body = jsonBody(init)
+      const name = String(body.name ?? '').trim() || 'Untitled preset'
+      const now = new Date().toISOString()
+      const source = body.snapshot ? state.cameraSettings : body
+      const saved = {
+        video: { ...state.cameraSettings.video, ...(source.video as object ?? {}) },
+        base: { ...state.cameraSettings.base, ...(source.base as object ?? {}) },
+        advanced: { ...state.cameraSettings.advanced, ...(source.advanced as object ?? {}) },
+        name,
+        camera_model: 'radcam',
+        created_at: now,
+        updated_at: now,
+      }
+      const existing = state.presets.findIndex(preset => preset.name === name)
+      if (existing >= 0) state.presets[existing] = saved
+      else state.presets.push(saved)
+      return saved
+    },
+  },
 
   // ── IP camera recording ──
   { method: 'GET', pattern: /^\/ipcam\/record\/status$/, handler: () => ({ recording: state.ipcamRecording }) },
@@ -327,6 +822,20 @@ async function binaryRoute(pathname: string, url: URL): Promise<Response | null>
     return new Response(csv, {
       status: 200,
       headers: { 'Content-Type': 'text/csv' },
+    })
+  }
+
+  const presetDownload = pathname.match(/^\/camera\/presets\/([^/]+)\/download$/)
+  if (presetDownload) {
+    const preset = findPreset(decodeURIComponent(presetDownload[1]))
+    const body = JSON.stringify(preset ?? { error: 'Preset not found' }, null, 2)
+    const filename = `${decodeURIComponent(presetDownload[1]).replace(/\s+/g, '_')}.doris-campreset.json`
+    return new Response(body, {
+      status: preset ? 200 : 404,
+      headers: {
+        'Content-Type': 'application/json',
+        'Content-Disposition': `attachment; filename="${filename}"`,
+      },
     })
   }
 
@@ -374,6 +883,7 @@ export function installApiMock(): void {
       const match = pathname.match(route.pattern)
       if (!match) continue
       const data = await route.handler({ url, init, match })
+      if (data instanceof Response) return data
       return new Response(JSON.stringify(data), {
         status: 200,
         headers: { 'Content-Type': 'application/json' },

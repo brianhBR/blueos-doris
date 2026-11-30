@@ -16,9 +16,12 @@ import type {
   ConfigurationSummary,
   ConnectionStatus,
   DeploymentConfiguration,
+  CameraPreset,
+  CameraSettingsBundle,
   DiveHistorySummary,
   DiveMissionState,
   DiveStatus,
+  SafeSurfaceStatus,
   LightSettings,
   LocationInfo,
   MediaFile,
@@ -66,11 +69,7 @@ function cameraSettings(overrides: Partial<CameraSettings> = {}): CameraSettings
     timelapse_light_pre: time('2'),
     timelapse_light_post: time('1'),
     resolution: '4K',
-    image_type: 'High-Rez JPG',
-    file_format: 'JPEG',
-    video_file_format: '.MP4',
     frame_rate: 30,
-    focus: 'auto',
     iso: 'auto',
     white_balance: 'auto',
     exposure: '0',
@@ -257,6 +256,11 @@ export const networkInfo: NetworkFullInfo = {
   is_scanning: false,
   serial_number: 'D-0042',
   hotspot_ssid: 'DORIS (D-0042)',
+  interfaces: [
+    { name: 'wlan0', mac: 'b8:27:eb:4f:1a:9c', ip_addresses: ['192.168.2.2'], is_up: true, role: 'hotspot' },
+    { name: 'eth0', mac: 'dc:a6:32:11:22:33', ip_addresses: ['10.0.4.20'], is_up: true, role: 'ethernet' },
+    { name: 'usb0', mac: null, ip_addresses: [], is_up: false, role: 'usb' },
+  ],
 }
 
 export const connectionStatus: ConnectionStatus = connection
@@ -305,6 +309,9 @@ export const diveHistory: DiveHistorySummary[] = [
     image_count: 214,
     video_count: 6,
     configuration: 'Puget Sound Benthic Survey',
+    processing_state: 'complete',
+    processing_finished_at: daysAgo(1),
+    processing_error: null,
   },
   {
     id: 'dive_20260724_0918',
@@ -322,6 +329,9 @@ export const diveHistory: DiveHistorySummary[] = [
     image_count: 341,
     video_count: 11,
     configuration: 'Deep Wall Timelapse',
+    processing_state: 'pending',
+    processing_finished_at: null,
+    processing_error: null,
   },
   {
     id: 'dive_20260721_1105',
@@ -339,6 +349,9 @@ export const diveHistory: DiveHistorySummary[] = [
     image_count: 18,
     video_count: 1,
     configuration: 'Shallow Test',
+    processing_state: 'failed',
+    processing_finished_at: daysAgo(6),
+    processing_error: 'USB copy of telemetry.mcap was shorter than the source',
   },
 ]
 
@@ -388,6 +401,8 @@ function image(n: number, stamp: string, diveName: string, phase: string, minute
     thumbnail_url: null,
     download_url: `/api/v1/media/download?path=${encodeURIComponent(path)}`,
     is_synced: n % 3 !== 0,
+    storage_locations: ['internal'],
+    backing_ids: [path],
   }
 }
 
@@ -409,6 +424,8 @@ function video(n: number, stamp: string, diveName: string, phase: string, opened
     thumbnail_url: null,
     download_url: `/api/v1/media/download?path=${encodeURIComponent(path)}`,
     is_synced: n % 2 === 0,
+    storage_locations: ['internal', 'external'],
+    backing_ids: [path, `usb:${path}`],
   }
 }
 
@@ -434,6 +451,8 @@ export const mediaFiles: MediaFile[] = [
     thumbnail_url: null,
     download_url: `/api/v1/media/download?path=${encodeURIComponent(`dive_${DIVE_A}/manifest.json`)}`,
     is_synced: true,
+    storage_locations: ['internal'],
+    backing_ids: [`dive_${DIVE_A}/manifest.json`],
   },
 ]
 
@@ -589,21 +608,149 @@ export const serialPorts: SerialPortInfo[] = [
 
 // ── Tracker (SensorConfiguration.vue direct fetches) ────────────────
 
+// services/tracker.py get_gps_data(), GPS_RAW_INT fix type 3 = 3D.
 export const trackerGps = {
-  latitude: 47.6019,
-  longitude: -122.3782,
-  altitude: 3.2,
+  fix_type: 3,
+  fix_type_name: '3D Fix',
+  lat: 47.6019,
+  lon: -122.3782,
+  alt_m: 3.2,
   satellites: 9,
-  fix: true,
-  timestamp: minutesAgo(2),
+  hdop: 0.9,
+  speed_mps: 0.1,
+  course_deg: 142,
+  last_update: minutesAgo(0.2),
 }
 
+// STATUSTEXT buffer served by GET /tracker/iridium-status. The sensor page
+// only treats lines that start with IRIDIUM / Doris AGT / GPS / RTC as
+// transcript rows, and finishes a test when it sees IRIDIUM ... PASSED.
+export const trackerStatusMessages = [
+  { id: 1, text: 'Doris AGT v0.3.1  IMEI 300434065264780', severity: 6, timestamp: minutesAgo(4) },
+  { id: 2, text: 'GPS: 3D fix, 9 sats, HDOP 0.9', severity: 6, timestamp: minutesAgo(3) },
+  { id: 3, text: 'RTC: synced', severity: 6, timestamp: minutesAgo(3) },
+  { id: 4, text: 'IRIDIUM: PASSED — SBD session complete', severity: 6, timestamp: minutesAgo(1) },
+]
+
 export const trackerIridiumStatus = {
-  messages: [
-    { id: 1, timestamp: minutesAgo(180), direction: 'outbound', status: 'delivered', text: 'Position report' },
-    { id: 2, timestamp: minutesAgo(60), direction: 'outbound', status: 'delivered', text: 'Position report' },
-  ],
-  last_id: 2,
-  imei: '300434065264780',
-  signal_quality: 4,
+  messages: trackerStatusMessages,
+  latest_id: trackerStatusMessages.length,
 }
+
+// ── Safe surface ────────────────────────────────────────────────────
+// A deployment-ready vehicle: both release paths agree, shutdown armed,
+// bench mode off. Shape is SafeSurfaceStatus / safe_surface.py status().
+
+export const safeSurfaceStatus: SafeSurfaceStatus = {
+  ready: true,
+  blockers: [],
+  warnings: [],
+  navigator_release_available: true,
+  agt_release_available: true,
+  firmware: {
+    version: '0.3.1',
+    min_required: '0.3.1',
+    compatible: true,
+    known: true,
+  },
+  protocol: {
+    capabilities: 7,
+    capabilities_compatible: true,
+    compatible: true,
+    release_capability_ok: true,
+    agt_release_path_ok: true,
+    release_request_known: true,
+    release_request_stale: false,
+    release_actual_known: true,
+    release_actual_stale: false,
+    release_requested: false,
+    release_actual: false,
+    release_mismatch: false,
+    agt_status_stale: false,
+    shutdown_enabled: true,
+    bench_mode: false,
+    power_shutdown_requested: false,
+    shutdown_state: 'idle',
+  },
+  frame: {
+    applied: true,
+    release: { ok: true },
+    critical_mismatches: {},
+  },
+}
+
+// ── Camera settings ─────────────────────────────────────────────────
+// Native br4kcam keys, same bundle the settings editor reads back.
+
+export const cameraSettingsBundle: CameraSettingsBundle = {
+  video: {
+    channel: 0,
+    encode_profile: 2,
+    encode_type: 5,
+    pixel_list: [
+      { width: 3840, height: 2160 },
+      { width: 2560, height: 1440 },
+      { width: 1920, height: 1080 },
+    ],
+    pic_width: 3840,
+    pic_height: 2160,
+    rc_mode: 0,
+    bitrate: 6144,
+    max_framerate: 30,
+    frame_rate: 25,
+    gop: 50,
+  },
+  base: {
+    hue: 128, brightness: 140, sharpness: 128, contrast: 132, saturation: 150, gamma: 128,
+    blc_level: 0, max_exposure: 100, auto_exposureEx: 0, AE_strategy_mode: 0, exposure_time: 100,
+    auto_awb: 0, awb_red: 128, awb_green: 128, awb_blue: 128, awb_auto_mode: 0,
+    awb_style_red: 128, awb_style_green: 128, awb_style_blue: 128,
+    auto_gain_mode: 0, auto_DGain_max: 200, auto_AGain_max: 200, max_sys_gain: 200,
+    manual_AGain_enable: 0, manual_AGain: 128, manual_DGain_enable: 0, manual_DGain: 128,
+    antiFog: 0, frameTurbo_pro: 0, rotate: 0,
+    sceneMode: 0,
+  },
+  advanced: {
+    mirror: 1, flip: 1, power_freq: 1, lens_correction: 0,
+    wdr_level: 0, wdr_sensor: 0, wdr_level_sensor: 0, hlc_enable: 0,
+    noiseReduction: 1, _2DNR_level: 1,
+    anti_flicker: 1, low_farme_rate: 0,
+    color_black: 0, led_control: 2, auto_iris: 1, scene_mode: 0,
+  },
+}
+
+function cameraPreset(name: string, overrides: Partial<CameraSettingsBundle> = {}): CameraPreset {
+  return {
+    name,
+    camera_model: 'radcam',
+    created_at: daysAgo(12),
+    updated_at: daysAgo(2),
+    video: { ...cameraSettingsBundle.video, ...overrides.video },
+    base: { ...cameraSettingsBundle.base, ...overrides.base },
+    advanced: { ...cameraSettingsBundle.advanced, ...overrides.advanced },
+  }
+}
+
+export const cameraPresets: CameraPreset[] = [
+  cameraPreset('Reef daylight'),
+  cameraPreset('Deep low-light', {
+    video: { bitrate: 4096, frame_rate: 15 },
+    base: { brightness: 180, auto_gain_mode: 1 },
+  }),
+]
+
+// dive_processing.py _STEP_LABELS, in order.
+export const processingSteps: { key: string; label: string }[] = [
+  { key: 'preflight', label: 'Check dive and USB capacity' },
+  { key: 'video', label: 'Build videos from segments' },
+  { key: 'verify_video', label: 'Verify videos and release segments' },
+  { key: 'logs', label: 'Collect extension logs' },
+  { key: 'radcam', label: 'Collect RadCam Spy logs' },
+  { key: 'binlogs', label: 'Copy autopilot logs to USB' },
+  { key: 'mcap', label: 'Copy telemetry log to USB' },
+  { key: 'csv', label: 'Export telemetry CSV to USB' },
+  { key: 'media', label: 'Copy videos and photos to USB' },
+  { key: 'record', label: 'Copy dive record to USB' },
+  { key: 'verify_usb', label: 'Verify USB copies' },
+  { key: 'flush', label: 'Flush USB' },
+]
