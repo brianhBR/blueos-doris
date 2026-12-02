@@ -255,9 +255,12 @@ def create_app() -> Robyn:
         # Re-apply the active camera preset once the camera/manager have had
         # time to come up.  Best-effort and off the critical path: a missing
         # camera or an uninstalled br4kcam-manager just logs and moves on.
+        # The br4kcam-manager usually finishes booting after DORIS, so retry
+        # with backoff instead of giving up after a single shot (otherwise the
+        # active preset silently never applies on a cold boot).
         async def _apply_active_camera_preset() -> None:
             await asyncio.sleep(15)
-            await apply_active_preset_best_effort(logger)
+            await apply_active_preset_best_effort(logger, retries=10)
 
         asyncio.get_event_loop().create_task(_apply_active_camera_preset())
 

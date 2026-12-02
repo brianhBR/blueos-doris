@@ -70,6 +70,17 @@ RECORDER_DIR = "recorder"
 USB_MEDIA_PREFIX = "usb:"
 
 
+class PresetNameConflictError(ValueError):
+    """Raised when a preset name would overwrite a *different* preset.
+
+    Preset files are keyed by a slug of the name (see ``StorageService._slug``),
+    so two distinct names that slugify to the same stem (e.g. ``"Reef"`` and
+    ``"reef"``, or ``"Dive #1"`` and ``"Dive 1"``) collide on disk.  Saving is
+    rejected in that case so a near-duplicate name can't silently clobber an
+    existing preset; re-saving the *same* name just updates it.
+    """
+
+
 _LEGACY_PRESETS_MIGRATED = False
 
 
@@ -1460,9 +1471,27 @@ class StorageService:
         return self._presets_dir / "_active.json"
 
     async def save_camera_preset(self, preset: CameraPreset) -> CameraPreset:
-        """Persist a camera preset as JSON (camera-native keys via by_alias)."""
-        preset.updated_at = datetime.now(timezone.utc)
+        """Persist a camera preset as JSON (camera-native keys via by_alias).
+
+        Rejects a *different* preset whose name slugifies to the same filename
+        as an existing one (raises :class:`PresetNameConflictError`), so a
+        near-duplicate name can't silently overwrite another preset.  Re-saving
+        the same name just updates it in place.
+        """
         path = self._presets_dir / f"{self._slug(preset.name)}.json"
+        if path.is_file():
+            try:
+                existing = CameraPreset.model_validate_json(path.read_text())
+                existing_name = existing.name
+            except Exception:  # noqa: BLE001 - unreadable/legacy file: treat as updatable
+                existing_name = None
+            if existing_name is not None and existing_name != preset.name:
+                raise PresetNameConflictError(
+                    f"A preset named {existing_name!r} already uses the same "
+                    f"identifier ({self._slug(preset.name)!r}). Choose a more "
+                    f"distinct name, or delete that preset first."
+                )
+        preset.updated_at = datetime.now(timezone.utc)
         path.write_text(preset.model_dump_json(indent=2, by_alias=True))
         logger.info(f"Camera preset saved: {preset.name} -> {path}")
         return preset
