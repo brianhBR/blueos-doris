@@ -9,6 +9,7 @@ persistence (:class:`.storage.StorageService`):
 * apply the "active" preset (used at startup and dive start).
 """
 
+import asyncio
 import logging
 from datetime import datetime, timezone
 from pathlib import Path
@@ -279,26 +280,68 @@ async def record_camera_sample(
         logger_.warning("Camera sample (%s) append failed: %s", phase, e)
 
 
-async def apply_active_preset_best_effort(logger_: logging.Logger) -> None:
+async def apply_active_preset_best_effort(
+    logger_: logging.Logger,
+    *,
+    retries: int = 0,
+    base_delay: float = 5.0,
+    max_delay: float = 30.0,
+) -> bool:
     """Best-effort apply of the active preset (startup / dive start).
 
     Never raises: a missing camera or unreachable manager just logs and
-    returns so it can't block startup or a dive.
+    returns ``False`` so it can't block startup or a dive.
+
+    The br4kcam-manager often finishes booting *after* DORIS, so at cold boot
+    the first attempt can hit a 404 / "no camera" from the manager and the
+    active preset would never get applied.  Pass ``retries`` > 0 to re-attempt
+    with exponential backoff (``base_delay`` doubling, capped at ``max_delay``)
+    until the manager answers.  ``retries=0`` keeps the single-shot behaviour
+    used at dive start, where the manager is already up.
+
+    Returns ``True`` once the active preset (or baseline defaults) was applied,
+    ``False`` if the camera/manager stayed unavailable or an error occurred.
     """
     service = CameraPresetService()
     try:
-        applied = await service.apply_active()
-        if applied:
-            # The preset is authoritative; apply_bundle already filled any
-            # H/I/J/M keys it omitted with DORIS's defaults.
-            logger_.info("Applied active camera preset: %s", applied)
-        else:
-            # No active preset: land the camera in DORIS's baseline defaults.
-            await service.apply_baseline_defaults()
-            logger_.info("Applied baseline camera defaults (no active preset)")
-    except Br4kcamError as e:
-        logger_.info("Active camera preset / defaults not applied: %s", e)
-    except Exception as e:  # noqa: BLE001
-        logger_.warning("Active camera preset / defaults failed: %s", e)
+        for attempt in range(retries + 1):
+            try:
+                applied = await service.apply_active()
+                if applied:
+                    # The preset is authoritative; apply_bundle already filled
+                    # any H/I/J/M keys it omitted with DORIS's defaults.
+                    logger_.info("Applied active camera preset: %s", applied)
+                else:
+                    # No active preset: land the camera in baseline defaults.
+                    await service.apply_baseline_defaults()
+                    logger_.info(
+                        "Applied baseline camera defaults (no active preset)"
+                    )
+                return True
+            except Br4kcamError as e:
+                # Manager/camera not ready yet -- this is the retryable case.
+                if attempt >= retries:
+                    logger_.info(
+                        "Active camera preset / defaults not applied "
+                        "(camera/manager unavailable): %s",
+                        e,
+                    )
+                    return False
+                delay = min(base_delay * (2**attempt), max_delay)
+                logger_.info(
+                    "Camera manager not ready (%s); retrying active-preset "
+                    "apply in %.0fs (attempt %d/%d)",
+                    e,
+                    delay,
+                    attempt + 1,
+                    retries,
+                )
+                await asyncio.sleep(delay)
+            except Exception as e:  # noqa: BLE001 - never propagate
+                logger_.warning(
+                    "Active camera preset / defaults failed: %s", e
+                )
+                return False
+        return False
     finally:
         await service.close()
