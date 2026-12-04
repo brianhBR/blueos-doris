@@ -324,6 +324,60 @@ def test_skipped_steps_do_not_fail_the_job(tmp_path, monkeypatch):
     assert json.loads(dive_file.read_text())["processing_state"] == "complete"
 
 
+def test_progress_is_saved_before_each_step(tmp_path, monkeypatch):
+    """A run killed mid-way must leave a record showing where it stopped."""
+    dives = tmp_path / "dives"
+    dive_file = _write_dive(dives, 7, status="completed")
+    service = DiveProcessingService()
+    seen: dict = {}
+
+    async def _ok(session, ctx):
+        return "fine"
+
+    async def _media(session, ctx):
+        steps = json.loads(dive_file.read_text())["processing_steps"]
+        seen.update({s["key"]: s["status"] for s in steps})
+        return "fine"
+
+    for key, _ in module._STEP_LABELS:
+        monkeypatch.setattr(service, f"_step_{key}", _ok, raising=False)
+    monkeypatch.setattr(service, "_step_media", _media, raising=False)
+
+    async def _scenario():
+        session = service.get_session(service.start(dive_file))
+        for _ in range(200):
+            if session.done:
+                break
+            await asyncio.sleep(0.01)
+        return session
+
+    asyncio.run(_scenario())
+
+    assert seen["csv"] == "done"
+    assert seen["media"] == "running"
+    assert seen["flush"] == "pending"
+
+
+def test_recover_marks_interrupted_runs_failed(tmp_path):
+    dives = tmp_path / "dives"
+    interrupted = _write_dive(
+        dives, 8, status="completed", processing_state="running",
+        processing_steps=[
+            {"key": "video", "label": "v", "status": "done", "detail": ""},
+            {"key": "media", "label": "m", "status": "running", "detail": ""},
+        ],
+    )
+    finished = _write_dive(dives, 9, status="completed", processing_state="complete")
+
+    assert module.recover_interrupted_runs(dives) == ["dive_0008"]
+
+    record = json.loads(interrupted.read_text())
+    assert record["processing_state"] == "failed"
+    assert "Interrupted" in record["processing_error"]
+    assert [s["status"] for s in record["processing_steps"]] == ["done", "failed"]
+    assert json.loads(finished.read_text())["processing_state"] == "complete"
+
+
 def test_active_dive_is_refused(tmp_path, monkeypatch):
     dives = tmp_path / "dives"
     dive_file = _write_dive(dives, 8)  # still active
@@ -661,6 +715,101 @@ def test_release_working_dir_only_after_copies_match(tmp_path: Path) -> None:
 
     assert released == work.name
     assert not work.exists()
+
+
+def test_release_accepts_a_stale_finalize_log_snapshot(tmp_path: Path) -> None:
+    """Finalize's doris.log snapshot is older and smaller than the system copy."""
+    doris = tmp_path / "DORIS"
+    usb_dir = doris / "dives" / "reef"
+    work = doris / "userdata" / "ipcam_recordings" / "dive_20260101_000000"
+    (work / "logs").mkdir(parents=True)
+    usb_dir.mkdir(parents=True)
+    (work / "logs" / "doris.log").write_bytes(b"log")
+    system = doris / "system" / "logs" / "reef"
+    system.mkdir(parents=True)
+    (system / "doris.log").write_bytes(b"log plus later lines")
+
+    released = _release_copied_working_dir(
+        {"dive_dir": work, "usb_dir": usb_dir, "slug": "reef"}
+    )
+
+    assert released == work.name
+
+
+def test_release_ignores_files_a_desktop_os_left_behind(tmp_path: Path) -> None:
+    doris = tmp_path / "DORIS"
+    usb_dir = doris / "dives" / "reef"
+    work = doris / "userdata" / "ipcam_recordings" / "dive_20260101_000000"
+    work.mkdir(parents=True)
+    usb_dir.mkdir(parents=True)
+    (work / "._clip.mp4").write_bytes(b"mac metadata")
+    (work / ".DS_Store").write_bytes(b"finder")
+
+    released = _release_copied_working_dir(
+        {"dive_dir": work, "usb_dir": usb_dir, "slug": "reef"}
+    )
+
+    assert released == work.name
+
+
+def test_media_leaves_macos_sidecars_out_of_the_video_folder(tmp_path: Path) -> None:
+    doris = tmp_path / "DORIS"
+    usb_dir = doris / "dives" / "reef"
+    work = doris / "userdata" / "ipcam_recordings" / "dive_20260101_000000"
+    work.mkdir(parents=True)
+    (work / "clip.mp4").write_bytes(b"video")
+    (work / "._clip.mp4").write_bytes(b"mac metadata")
+    ctx = {"dive_dir": work, "usb_dir": usb_dir, "copied": []}
+
+    detail = asyncio.run(DiveProcessingService()._step_media(_media_session(), ctx))
+
+    assert detail == "1 video(s), 0 photo(s)"
+    assert not (usb_dir / "video" / "._clip.mp4").exists()
+
+
+def _media_session() -> "module.ProcessingSession":
+    return module.ProcessingSession(
+        session_id="t", dive_id="dive_0001", dive_file="",
+        steps=[module.ProcessingStep(key=k, label=v) for k, v in module._STEP_LABELS],
+    )
+
+
+def test_media_moves_videos_into_the_dive_folder_on_the_same_stick(
+    tmp_path: Path,
+) -> None:
+    doris = tmp_path / "DORIS"
+    usb_dir = doris / "dives" / "reef"
+    work = doris / "userdata" / "ipcam_recordings" / "dive_20260101_000000"
+    (work / "photos").mkdir(parents=True)
+    (work / "clip.mp4").write_bytes(b"video")
+    (work / "photos" / "shot.jpg").write_bytes(b"jpg")
+    (work / "stream_log.jsonl").write_text("{}\n")
+    ctx = {"dive_dir": work, "usb_dir": usb_dir, "copied": []}
+
+    detail = asyncio.run(DiveProcessingService()._step_media(_media_session(), ctx))
+
+    assert detail == "1 video(s), 1 photo(s)"
+    assert (usb_dir / "video" / "clip.mp4").read_bytes() == b"video"
+    assert (usb_dir / "photos" / "shot.jpg").is_file()
+    assert (usb_dir / "camera" / "stream_log.jsonl").is_file()
+    assert not (work / "clip.mp4").exists()
+    assert (usb_dir / "video" / "clip.mp4", 5) in ctx["copied"]
+
+
+def test_media_copies_internal_recordings_to_another_filesystem(
+    tmp_path: Path, monkeypatch
+) -> None:
+    usb_dir = tmp_path / "usb" / "DORIS" / "dives" / "reef"
+    internal = tmp_path / "internal" / "dive_20260101_000000"
+    internal.mkdir(parents=True)
+    (internal / "clip.mp4").write_bytes(b"video")
+    monkeypatch.setattr(module, "_same_filesystem", lambda a, b: False)
+    ctx = {"dive_dir": internal, "usb_dir": usb_dir, "copied": []}
+
+    asyncio.run(DiveProcessingService()._step_media(_media_session(), ctx))
+
+    assert (usb_dir / "video" / "clip.mp4").is_file()
+    assert (internal / "clip.mp4").is_file()
 
 
 def test_release_leaves_internal_recordings(tmp_path: Path) -> None:

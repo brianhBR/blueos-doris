@@ -48,6 +48,10 @@ USB_SUBDIR = "dives"
 
 _VEHICLE_LOG_RE = re.compile(r"^(?:doris|dmesg)\.log", re.IGNORECASE)
 
+# Files a desktop OS leaves behind when the stick is browsed (macOS AppleDouble
+# ``._*`` sidecars, Finder and Explorer caches).  Never mission data.
+_OS_JUNK_RE = re.compile(r"^(?:\._.*|\.DS_Store|Thumbs\.db|desktop\.ini)$", re.IGNORECASE)
+
 
 def _is_vehicle_log(path: Path) -> bool:
     """True for doris/dmesg diagnostics, which are not a dive's mission data."""
@@ -120,8 +124,12 @@ def _release_copied_working_dir(ctx: dict) -> str | None:
     except OSError:
         return None
     for src in files:
+        if _OS_JUNK_RE.match(src.name):
+            continue
+        # The workspace copy is finalize's snapshot of logs that kept growing,
+        # so it never matches the later copy in system/logs by size.
         if _is_vehicle_log(src):
-            if not _same_size(src, system_dir / src.name):
+            if not (system_dir / src.name).is_file():
                 return None
             continue
         if not _bundle_has_file(usb_dir, src):
@@ -242,6 +250,55 @@ def _data_root() -> Path:
 def _write_record_atomic(dive_file: Path, record: dict) -> None:
     """Persist a dive record without leaving a truncated file behind."""
     write_json_atomic(dive_file, record)
+
+
+def _persist_progress(dive_file: Path, session: "ProcessingSession") -> None:
+    """Save step progress so a run killed mid-way shows where it stopped.
+
+    Re-reads the record rather than writing the job's copy, because some steps
+    write fields of their own to the record on disk.
+    """
+    try:
+        record = json.loads(dive_file.read_text())
+        record["processing_steps"] = [asdict(s) for s in session.steps]
+        write_json_atomic(dive_file, record)
+    except Exception as e:
+        logger.warning("Could not save processing progress for %s: %s", dive_file.name, e)
+
+
+_INTERRUPTED_ERROR = "Interrupted: DORIS restarted during processing; run it again"
+
+
+def recover_interrupted_runs(dives_dir: Path) -> list[str]:
+    """Mark records left ``running`` by a previous process as ``failed``.
+
+    Only one job runs at a time and none survive a restart, so any record still
+    ``running`` at startup was cut off, and would otherwise show as processing
+    forever with no way to retry it.  Call this before any job can start.
+    """
+    recovered: list[str] = []
+    if not dives_dir.is_dir():
+        return recovered
+    for dive_file in sorted(dives_dir.glob("dive_*.json")):
+        try:
+            record = json.loads(dive_file.read_text())
+        except Exception:
+            continue
+        if record.get("processing_state") != "running":
+            continue
+        record["processing_state"] = "failed"
+        record["processing_error"] = _INTERRUPTED_ERROR
+        for step in record.get("processing_steps") or []:
+            if step.get("status") == "running":
+                step["status"] = "failed"
+                step["detail"] = "interrupted"
+        try:
+            write_json_atomic(dive_file, record)
+        except Exception as e:
+            logger.warning("Could not recover %s: %s", dive_file.name, e)
+            continue
+        recovered.append(dive_file.stem)
+    return recovered
 
 
 async def quiesce_dive(
@@ -385,6 +442,27 @@ def _copy_verified(src: Path, dest: Path) -> int:
         raise
     os.replace(tmp, dest)
     return written
+
+
+def _same_filesystem(a: Path, b: Path) -> bool:
+    try:
+        return a.stat().st_dev == b.stat().st_dev
+    except OSError:
+        return False
+
+
+def _transfer(src: Path, dest: Path, move: bool) -> int:
+    """Move ``src`` to ``dest`` with a rename, or copy it. Returns its size.
+
+    A rename only happens within one filesystem, where it is atomic, so the
+    file is never in two places or half in one.
+    """
+    if not move:
+        return _copy_verified(src, dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    size = src.stat().st_size
+    os.replace(src, dest)
+    return size
 
 
 def _note_copy(ctx: dict, dest: Path, expected: int | None = None) -> None:
@@ -602,10 +680,12 @@ class DiveProcessingService:
                 step.detail = "earlier step failed"
                 continue
             step.status = "running"
+            _persist_progress(dive_file, session)
             try:
                 detail = await handlers[step.key](session, ctx)
                 step.status = "done"
                 step.detail = detail or ""
+                self._log(session, f"{step.label}: done ({step.detail})")
             except StepSkipped as skip:
                 step.status = "skipped"
                 step.detail = str(skip)
@@ -946,28 +1026,36 @@ class DiveProcessingService:
             raise StepSkipped("no dive recording folder")
 
         def _copy_media() -> tuple[int, int]:
+            # A workspace on the same stick as the bundle is moved rather than
+            # copied, so each video lives only in its dive folder.  Internal
+            # recordings are copied and stay on the vehicle.
+            usb_dir.mkdir(parents=True, exist_ok=True)
+            move = _same_filesystem(dive_dir, usb_dir)
+
+            def _place(src: Path, dest: Path) -> None:
+                _note_copy(ctx, dest, _transfer(src, dest, move))
+
             videos = 0
             photos = 0
             for src in sorted(dive_dir.glob("*.mp4")):
-                written = _copy_verified(src, usb_dir / "video" / src.name)
-                _note_copy(ctx, usb_dir / "video" / src.name, written)
+                if _OS_JUNK_RE.match(src.name):
+                    continue
+                _place(src, usb_dir / "video" / src.name)
                 videos += 1
             for src in sorted(dive_dir.rglob("*.jpg")):
-                written = _copy_verified(src, usb_dir / "photos" / src.name)
-                _note_copy(ctx, usb_dir / "photos" / src.name, written)
+                if _OS_JUNK_RE.match(src.name):
+                    continue
+                _place(src, usb_dir / "photos" / src.name)
                 photos += 1
             stream = dive_dir / "stream_log.jsonl"
             if stream.is_file():
-                written = _copy_verified(stream, usb_dir / "camera" / stream.name)
-                _note_copy(ctx, usb_dir / "camera" / stream.name, written)
+                _place(stream, usb_dir / "camera" / stream.name)
             logs_dir = dive_dir / "logs"
             if logs_dir.is_dir():
                 for src in sorted(logs_dir.rglob("*")):
                     if not src.is_file() or _is_vehicle_log(src):
                         continue
-                    rel = src.relative_to(logs_dir)
-                    written = _copy_verified(src, usb_dir / "camera" / rel)
-                    _note_copy(ctx, usb_dir / "camera" / rel, written)
+                    _place(src, usb_dir / "camera" / src.relative_to(logs_dir))
             return videos, photos
 
         videos, photos = await asyncio.to_thread(_copy_media)
