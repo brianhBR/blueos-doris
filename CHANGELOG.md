@@ -29,6 +29,10 @@
 - The Pi rail alarm fires only on low EXT5V or a current undervolt/throttle
   flag. The flags `vcgencmd get_throttled` latches since boot are logged once
   when they change, instead of an alarm every 30 seconds until reboot.
+- Bench mode is removed. Every AGT shutdown request is now honored: BlueOS
+  disarms, closes the dive, sends `PWR_ACK` and powers off. The AGT card
+  toggle, the `/api/v1/artemis/shutdown-policy` routes and the
+  `DORIS_AGT_SHUTDOWN_ENABLED` setting are gone.
 - RadCam Spy session logs are downloaded from the extension's
   `/api/logs/<name>/download` route; the bare route only accepts DELETE.
 

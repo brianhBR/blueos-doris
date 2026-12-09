@@ -174,7 +174,7 @@ def test_wrong_source_cannot_change_shutdown_state():
     service = SafeSurfaceService()
     service.process_named_value(1, 191, "PWR_SHDN", 1.0)
     service.process_named_value(255, 192, "PWR_SHDN", 1.0)
-    assert service.state.shutdown_state in {"bench_disabled", "idle"}
+    assert service.state.shutdown_state == "idle"
     assert service.state.power_shutdown_requested is False
     assert service._shutdown_task is None
 
@@ -235,7 +235,6 @@ def test_heartbeat_armed_decodes_mavlink2rest_base_mode():
 
 
 async def test_shutdown_does_not_depend_on_runtime_firmware_check(monkeypatch):
-    monkeypatch.setattr(module, "automatic_payload_shutdown_enabled", lambda: True)
     service = SafeSurfaceService()
     started = asyncio.Event()
 
@@ -251,7 +250,6 @@ async def test_shutdown_does_not_depend_on_runtime_firmware_check(monkeypatch):
 
 
 def test_shutdown_requires_fresh_capability(monkeypatch):
-    monkeypatch.setattr(module, "automatic_payload_shutdown_enabled", lambda: True)
     monkeypatch.setattr(module.time, "monotonic", lambda: 100.0)
     service = SafeSurfaceService()
     service.process_named_value(1, 192, "AGT_CAP", 3.0)
@@ -264,7 +262,6 @@ def test_shutdown_requires_fresh_capability(monkeypatch):
 
 
 async def test_repeated_shutdown_request_spawns_one_task(monkeypatch):
-    monkeypatch.setattr(module, "automatic_payload_shutdown_enabled", lambda: True)
     service = SafeSurfaceService()
     service.process_named_value(1, 192, "AGT_CAP", 3.0)
     started = []
@@ -288,32 +285,7 @@ async def test_repeated_shutdown_request_spawns_one_task(monkeypatch):
     assert service.state.shutdown_state == "idle"
 
 
-async def test_bench_mode_quiesces_without_ack_or_poweroff(monkeypatch):
-    monkeypatch.setattr(module, "automatic_payload_shutdown_enabled", lambda: False)
-    service = SafeSurfaceService()
-    events = []
-
-    async def disarm_and_finalize():
-        events.extend(["disarm", "flush"])
-
-    async def forbidden(*args, **kwargs):
-        raise AssertionError("bench mode must not ACK or power off")
-
-    monkeypatch.setattr(service, "_disarm_and_finalize", disarm_and_finalize)
-    monkeypatch.setattr(service, "_send_named_float", forbidden)
-    monkeypatch.setattr(service, "_run_host_command", forbidden)
-
-    service.process_named_value(1, 192, "PWR_SHDN", 1.0)
-    assert service._shutdown_task is not None
-    await service._shutdown_task
-
-    assert events == ["disarm", "flush"]
-    assert service.state.shutdown_state == "bench_disabled"
-    assert service.state.power_shutdown_requested is True
-
-
 async def test_failed_shutdown_allows_retry(monkeypatch):
-    monkeypatch.setattr(module, "automatic_payload_shutdown_enabled", lambda: True)
     service = SafeSurfaceService()
     service._shutdown_request_latched = True
 
@@ -410,8 +382,7 @@ def test_release_mismatch_only_removes_the_agt_path():
     assert any("disagree" in w for w in readiness["warnings"])
 
 
-def test_enabled_shutdown_does_not_require_the_agt_release_path(monkeypatch):
-    monkeypatch.setattr(module, "automatic_payload_shutdown_enabled", lambda: True)
+def test_shutdown_does_not_require_the_agt_release_path():
     degraded = SafeSurfaceService().evaluate_release_readiness(
         OLD_FIRMWARE, _healthy_frame()
     )
@@ -551,7 +522,6 @@ def test_recovery_latch_ignores_other_senders():
 
 async def test_shutdown_defers_heavy_processing(monkeypatch, tmp_path):
     """The AGT holds power up while it waits, so this path must stay cheap."""
-    monkeypatch.setattr(module, "automatic_payload_shutdown_enabled", lambda: True)
     service = SafeSurfaceService()
     service._shutdown_request_latched = True
 

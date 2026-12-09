@@ -27,10 +27,8 @@ Lua remains armed and continues sending telemetry so ArduPilot keeps MCAP and
 BIN logging throughout that dwell. The backend then commands and verifies
 disarm, quiesces the dive, runs `sync`, sends `PWR_ACK=1` from system
 1/component 191 until the AGT confirms `PWR_STAGE=2`, and only then asks BlueOS
-Commander to power off. Operators
-can persistently enable **Bench mode** on the AGT sensor card: BlueOS still
-disarms and closes the dive on `PWR_SHDN`, but withholds both `PWR_ACK` and host
-poweroff so the payload remains powered.
+Commander to power off. Every AGT shutdown request is honored; there is no
+setting that withholds the ACK.
 
 Component 191 is `MAV_COMP_ID_ONBOARD_COMPUTER`, which BlueOS's mavlink-server
 also advertises for itself. A successful HTTP injection only proves that the
