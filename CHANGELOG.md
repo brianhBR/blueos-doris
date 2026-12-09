@@ -22,6 +22,10 @@
 - The hotspot DNS server for `doris.local` is no longer restarted every 30
   seconds. The watchdog's liveness check used `kill -0`, which fails for a
   `pi` user against dnsmasq running as `nobody`, so it always looked dead.
+- The time-sync state moved to `configurations/.timesync_state`. As
+  `timesync_state.json` it was listed as a deployment configuration and logged
+  `Skipping invalid config file` every few seconds. The old file is read once
+  and removed.
 - RadCam Spy session logs are downloaded from the extension's
   `/api/logs/<name>/download` route; the bare route only accepts DELETE.
 

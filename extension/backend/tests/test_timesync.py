@@ -74,6 +74,30 @@ def test_message_age_unparseable_returns_none():
 # ── persistence / boot floor ───────────────────────────────────────
 
 
+@pytest.fixture(autouse=True)
+def _isolated_legacy_state(tmp_path, monkeypatch):
+    monkeypatch.setattr(timesync, "_LEGACY_STATE_FILE", tmp_path / "legacy.json")
+
+
+def test_state_is_not_listed_as_a_configuration():
+    assert timesync._STATE_FILE.parent.name == "configurations"
+    assert not timesync._STATE_FILE.match("*.json")
+
+
+def test_legacy_state_is_read_then_removed_on_write(tmp_path, monkeypatch):
+    monkeypatch.setattr(timesync, "_STATE_FILE", tmp_path / ".timesync_state")
+    old = datetime(2026, 5, 29, 12, 0, 0, tzinfo=timezone.utc)
+    timesync._LEGACY_STATE_FILE.write_text(
+        '{"last_good_utc": "2026-05-29T12:00:00+00:00"}'
+    )
+    assert timesync._read_state() == old
+
+    new = old + timedelta(hours=1)
+    timesync._write_state(new)
+    assert not timesync._LEGACY_STATE_FILE.exists()
+    assert timesync._read_state() == new
+
+
 def test_state_roundtrip(tmp_path, monkeypatch):
     monkeypatch.setattr(timesync, "_STATE_FILE", tmp_path / "timesync_state.json")
     dt = datetime(2026, 5, 29, 12, 0, 0, tzinfo=timezone.utc)
