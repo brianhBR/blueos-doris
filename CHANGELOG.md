@@ -2,6 +2,9 @@
 
 ## bh-0.6
 
+- The Pi rail alarm fires only on low EXT5V or a current undervolt/throttle
+  flag. The flags `vcgencmd get_throttled` latches since boot are logged once
+  when they change, instead of an alarm every 30 seconds until reboot.
 - Recovery remains armed until the AGT finishes its three-minute surface dwell
   and asserts `PWR_SHDN`. This keeps ArduPilot's MCAP and BIN logs open for the
   full dwell. BlueOS then commands and verifies disarm before quiescing the

@@ -101,6 +101,10 @@ POWER_POLL_S = 5
 EXT5V_WARN_V = 4.75
 # Raspberry Pi firmware mailbox error; not an undervolt sticky bit.
 THROTTLED_MAILBOX_ERROR = 0x80000001
+# `vcgencmd get_throttled`: bits 0-3 are current conditions, bits 16-19 the
+# same conditions latched since boot.
+THROTTLED_NOW_MASK = 0xF
+THROTTLED_SINCE_BOOT_MASK = 0xF0000
 
 # One Commander round-trip.  Channel names match `vcgencmd pmic_read_adc`.
 POWER_HOST_CMD = (
@@ -126,6 +130,7 @@ _THROTTLED_RE = re.compile(r"throttled=(0x[0-9a-f]+)", re.IGNORECASE)
 _dmesg_task: asyncio.Task | None = None
 _power_task: asyncio.Task | None = None
 _power_host_fail_logged = False
+_last_throttled_since_boot = 0
 
 logger = logging.getLogger(__name__)
 
@@ -235,20 +240,26 @@ def format_power_sample(sample: dict[str, object]) -> str:
     )
 
 
+def _throttled_bits(sample: dict[str, object]) -> int:
+    throttled = sample.get("throttled")
+    if not isinstance(throttled, str):
+        return 0
+    try:
+        bits = int(throttled, 16)
+    except ValueError:
+        return 0
+    return 0 if bits == THROTTLED_MAILBOX_ERROR else bits
+
+
 def power_sample_is_alarm(sample: dict[str, object]) -> bool:
     ext5v = sample.get("ext5v_v")
     if isinstance(ext5v, float) and ext5v < EXT5V_WARN_V:
         return True
-    throttled = sample.get("throttled")
-    if not isinstance(throttled, str):
-        return False
-    try:
-        bits = int(throttled, 16)
-    except ValueError:
-        return False
-    if bits in (0, THROTTLED_MAILBOX_ERROR):
-        return False
-    return True
+    return bool(_throttled_bits(sample) & THROTTLED_NOW_MASK)
+
+
+def throttled_since_boot(sample: dict[str, object]) -> int:
+    return _throttled_bits(sample) & THROTTLED_SINCE_BOOT_MASK
 
 
 def setup_persistent_logging(level: int = logging.DEBUG) -> Path:
@@ -372,7 +383,7 @@ async def _dmesg_loop() -> None:
 
 async def _sample_power_once() -> None:
     """Ask the host for PMIC/hwmon rails; write power.log; warn on sag."""
-    global _power_host_fail_logged
+    global _power_host_fail_logged, _last_throttled_since_boot
     from .hotspot_radio import _run_host_command
 
     ok, out = await _run_host_command(POWER_HOST_CMD, timeout=15.0)
@@ -388,6 +399,10 @@ async def _sample_power_once() -> None:
     power_logger.info(line)
     if power_sample_is_alarm(sample):
         logger.warning("Pi rail alarm: %s", line)
+    since_boot = throttled_since_boot(sample)
+    if since_boot and since_boot != _last_throttled_since_boot:
+        logger.warning("Pi undervolted or throttled since boot: %s", line)
+    _last_throttled_since_boot = since_boot
 
 
 async def _power_loop() -> None:
