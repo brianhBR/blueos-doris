@@ -55,8 +55,11 @@ _SANE_YEAR_HI = 2030
 # Persist the last-good UTC here so a power-cut reboot can floor the clock
 # forward instead of dropping to the epoch.  ``configurations`` is a
 # persistent bind mount that survives container restarts and reboots.
+# Every ``*.json`` there is listed as a deployment configuration, so the
+# state lives in a dotfile without that extension.
 _DATA_ROOT = Path(os.environ.get("DORIS_DATA_ROOT", "/tmp/storage"))
-_STATE_FILE = _DATA_ROOT / "configurations" / "timesync_state.json"
+_STATE_FILE = _DATA_ROOT / "configurations" / ".timesync_state"
+_LEGACY_STATE_FILE = _DATA_ROOT / "configurations" / "timesync_state.json"
 
 
 def _clock_is_sane() -> bool:
@@ -113,9 +116,13 @@ def _message_age_seconds(data: dict) -> float | None:
 
 def _read_state() -> datetime | None:
     """Read the persisted last-good UTC, or ``None`` if absent/invalid."""
-    try:
-        raw = _STATE_FILE.read_text()
-    except (FileNotFoundError, OSError):
+    for path in (_STATE_FILE, _LEGACY_STATE_FILE):
+        try:
+            raw = path.read_text()
+            break
+        except (FileNotFoundError, OSError):
+            continue
+    else:
         return None
     try:
         value = json.loads(raw).get("last_good_utc")
@@ -146,6 +153,7 @@ def _write_state(dt: datetime) -> None:
                 }
             )
         )
+        _LEGACY_STATE_FILE.unlink(missing_ok=True)
     except OSError as exc:
         logger.debug("Could not persist timesync state: %s", exc)
 
