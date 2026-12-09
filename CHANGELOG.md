@@ -26,6 +26,9 @@
   `timesync_state.json` it was listed as a deployment configuration and logged
   `Skipping invalid config file` every few seconds. The old file is read once
   and removed.
+- The Pi rail alarm fires only on low EXT5V or a current undervolt/throttle
+  flag. The flags `vcgencmd get_throttled` latches since boot are logged once
+  when they change, instead of an alarm every 30 seconds until reboot.
 - RadCam Spy session logs are downloaded from the extension's
   `/api/logs/<name>/download` route; the bare route only accepts DELETE.
 

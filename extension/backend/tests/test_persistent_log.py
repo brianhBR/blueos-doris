@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
-from doris.services import persistent_log as pl
+import logging
 
+import pytest
+
+from doris.services import persistent_log as pl
 
 SAMPLE_HOST_OK = """\
 EXT5V=EXT5V_V volt(24)=5.01400000V
@@ -79,3 +82,36 @@ def test_mailbox_error_is_not_undervolt_alarm() -> None:
     assert sample["throttled"] == "0x80000001"
     assert sample["ext5v_v"] == 5.01
     assert not pl.power_sample_is_alarm(sample)
+    assert pl.throttled_since_boot(sample) == 0
+
+
+def test_since_boot_throttle_bits_alone_are_not_alarm() -> None:
+    sample = {"ext5v_v": 4.85, "throttled": "0x50000"}
+    assert not pl.power_sample_is_alarm(sample)
+    assert pl.throttled_since_boot(sample) == 0x50000
+
+
+def test_current_throttle_bit_is_alarm() -> None:
+    assert pl.power_sample_is_alarm({"ext5v_v": 4.9, "throttled": "0x1"})
+
+
+async def test_since_boot_warning_logs_once_per_change(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from doris.services import hotspot_radio
+
+    host_out = SAMPLE_HOST_OK.replace("throttled=0x0", "throttled=0x50000")
+
+    async def fake_run(cmd: str, timeout: float = 0) -> tuple[bool, str]:
+        return True, host_out
+
+    monkeypatch.setattr(hotspot_radio, "_run_host_command", fake_run)
+    monkeypatch.setattr(pl, "_last_throttled_since_boot", 0)
+    caplog.set_level(logging.WARNING, logger=pl.logger.name)
+
+    for _ in range(3):
+        await pl._sample_power_once()
+
+    warnings = [r.getMessage() for r in caplog.records]
+    assert sum("since boot" in m for m in warnings) == 1
+    assert not any("rail alarm" in m for m in warnings)
