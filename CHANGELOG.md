@@ -2,6 +2,9 @@
 
 ## bh-0.6
 
+- The hotspot DNS server for `doris.local` is no longer restarted every 30
+  seconds. The watchdog's liveness check used `kill -0`, which fails for a
+  `pi` user against dnsmasq running as `nobody`, so it always looked dead.
 - Recovery remains armed until the AGT finishes its three-minute surface dwell
   and asserts `PWR_SHDN`. This keeps ArduPilot's MCAP and BIN logs open for the
   full dwell. BlueOS then commands and verifies disarm before quiescing the

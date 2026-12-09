@@ -215,7 +215,11 @@ async def test_start_hotspot_dns_idempotent_when_already_running(
 
     # Only the alive-check ran via _run_host_command; no spawn issued.
     assert len(spawn.calls) == 1
-    assert "kill -0" in spawn.calls[0]
+    assert "/proc/$_pid" in spawn.calls[0]
+    assert "kill -0" not in spawn.calls[0], (
+        "dnsmasq runs as nobody and Commander as pi, so kill -0 hits "
+        "EPERM and the watchdog would respawn dnsmasq every tick"
+    )
 
 
 # ---------------------------------------------------------------------
