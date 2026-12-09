@@ -29,7 +29,6 @@ import httpx
 import websockets
 
 from ..config import blueos_services
-from .shutdown_policy import automatic_payload_shutdown_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -230,7 +229,7 @@ class SafeSurfaceState:
     last_release_request: str | None = None
     last_agt_update_monotonic: float | None = None
     last_agt_update: str | None = None
-    shutdown_state: str = "disabled"
+    shutdown_state: str = "idle"
     shutdown_error: str | None = None
     # Latched once Lua reports RECOVERY, so a late UI poll can tell a finished
     # dive apart from an abandoned one even after the vehicle has restarted.
@@ -241,11 +240,7 @@ class SafeSurfaceService:
     """Track the AGT protocol and execute the deployment shutdown handshake."""
 
     def __init__(self) -> None:
-        self.state = SafeSurfaceState(
-            shutdown_state=(
-                "idle" if automatic_payload_shutdown_enabled() else "bench_disabled"
-            )
-        )
+        self.state = SafeSurfaceState()
         self._task: asyncio.Task | None = None
         self._shutdown_task: asyncio.Task | None = None
         self._shutdown_request_latched = False
@@ -365,19 +360,9 @@ class SafeSurfaceService:
             if self._shutdown_task is None or self._shutdown_task.done():
                 self._shutdown_task = None
                 self.state.shutdown_error = None
-                self.state.shutdown_state = (
-                    "idle"
-                    if automatic_payload_shutdown_enabled()
-                    else "bench_disabled"
-                )
+                self.state.shutdown_state = "idle"
             return
         if self._shutdown_request_latched:
-            return
-        if not automatic_payload_shutdown_enabled():
-            self._shutdown_request_latched = True
-            self._shutdown_task = asyncio.create_task(
-                self._bench_quiesce_sequence(), name="agt-bench-quiesce"
-            )
             return
         capabilities = self.state.capabilities or 0
         capability_updated = self.state.last_capability_update_monotonic
@@ -397,20 +382,6 @@ class SafeSurfaceService:
         self._shutdown_task = asyncio.create_task(
             self._shutdown_sequence(), name="agt-safe-shutdown"
         )
-
-    async def _bench_quiesce_sequence(self) -> None:
-        """Close the dive on an AGT request without ACKing or powering off."""
-        try:
-            await self._disarm_and_finalize()
-            self.state.shutdown_state = "bench_disabled"
-            logger.warning(
-                "AGT shutdown request quiesced, but bench mode withheld PWR_ACK"
-            )
-        except Exception as error:
-            self.state.shutdown_state = "error"
-            self.state.shutdown_error = str(error)
-            self._shutdown_request_latched = False
-            logger.exception("AGT bench-mode quiesce failed")
 
     async def _shutdown_sequence(self) -> None:
         """Disarm, flush data, acknowledge the AGT, then request host poweroff."""
@@ -590,7 +561,6 @@ class SafeSurfaceService:
             and release_actual_known
             and not mismatch
         )
-        shutdown_enabled = automatic_payload_shutdown_enabled()
         return {
             "capabilities": capabilities,
             "required_capabilities": REQUIRED_CAPABILITIES,
@@ -608,8 +578,6 @@ class SafeSurfaceService:
             "release_mismatch": mismatch,
             "agt_status_stale": capability_stale or release_actual_stale,
             "last_agt_update": self.state.last_agt_update,
-            "shutdown_enabled": shutdown_enabled,
-            "bench_mode": not shutdown_enabled,
             "power_shutdown_requested": self.state.power_shutdown_requested,
             "power_shutdown_stage": self.state.power_shutdown_stage,
             "shutdown_state": self.state.shutdown_state,
