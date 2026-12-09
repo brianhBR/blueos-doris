@@ -19,6 +19,9 @@
   now saves the autopilot's log number when the dive closes, so reprocessing
   later no longer sweeps in every arm cycle since. Dives closed before this
   change are cut at the first log still being written after the dive ended.
+- The hotspot DNS server for `doris.local` is no longer restarted every 30
+  seconds. The watchdog's liveness check used `kill -0`, which fails for a
+  `pi` user against dnsmasq running as `nobody`, so it always looked dead.
 - RadCam Spy session logs are downloaded from the extension's
   `/api/logs/<name>/download` route; the bare route only accepts DELETE.
 
