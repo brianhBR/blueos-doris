@@ -11,6 +11,8 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .binlog import read_lastlog_num
+
 logger = logging.getLogger(__name__)
 
 _DIVE_FILE_RE = re.compile(r"^dive_(\d{4})\.json$")
@@ -26,6 +28,15 @@ def write_json_atomic(path: Path, payload: dict) -> None:
     tmp = path.with_suffix(path.suffix + ".part")
     tmp.write_text(json.dumps(payload, indent=2, default=str))
     os.replace(tmp, path)
+
+
+def _lastlog_num() -> int | None:
+    """The autopilot's latest log number, so later arm cycles can be excluded."""
+    try:
+        return read_lastlog_num()
+    except Exception as e:
+        logger.warning("Could not read LASTLOG at dive close: %s", e)
+        return None
 
 
 def update_active_dive_record(dives_dir: Path, new_status: str) -> Path | None:
@@ -48,6 +59,9 @@ def update_active_dive_record(dives_dir: Path, new_status: str) -> Path | None:
             if record.get("status") == "active":
                 record["status"] = new_status
                 record["ended_at"] = datetime.now(tz=timezone.utc).isoformat()
+                end_num = _lastlog_num()
+                if end_num is not None:
+                    record.setdefault("bin_log_end_num", end_num)
                 record.setdefault("processing_state", "pending")
                 write_json_atomic(dive_file, record)
                 logger.info("Dive record updated: %s -> %s", dive_file.name, new_status)

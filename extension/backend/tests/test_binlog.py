@@ -105,6 +105,51 @@ def test_select_primary_range(tmp_path: Path) -> None:
     assert [p.name for p in paths] == ["00000101.BIN", "00000102.BIN"]
 
 
+def test_select_stops_at_the_log_number_recorded_at_dive_close(tmp_path: Path) -> None:
+    """Arm cycles after the dive must not be archived with it on reprocessing."""
+    now = datetime.now(tz=timezone.utc)
+    _make_bin(tmp_path, 101, mtime=now - timedelta(hours=5))
+    _make_bin(tmp_path, 102, mtime=now - timedelta(hours=1))
+    _make_bin(tmp_path, 103, mtime=now)
+    _write_lastlog(tmp_path, 103)
+    record = {
+        "started_at": (now - timedelta(hours=6)).isoformat(),
+        "ended_at": (now - timedelta(hours=5)).isoformat(),
+        "bin_log_start_num": 100,
+        "bin_log_end_num": 101,
+    }
+
+    paths = binlog.select_bin_logs_for_dive(record, logs_dir=tmp_path)
+
+    assert [p.name for p in paths] == ["00000101.BIN"]
+
+
+def test_select_cuts_older_dives_after_the_first_log_past_the_end(
+    tmp_path: Path,
+) -> None:
+    """Without an end number, later power cycles are dropped by time.
+
+    Matches dive_0031: its last log finished at disarm just before the dive
+    closed, and four more arm cycles followed hours later.
+    """
+    ended = datetime(2026, 12, 9, 14, 8, 35, tzinfo=timezone.utc)
+    _make_bin(tmp_path, 423, mtime=ended - timedelta(hours=7))
+    _make_bin(tmp_path, 424, mtime=ended - timedelta(seconds=20))
+    _make_bin(tmp_path, 425, mtime=ended + timedelta(hours=4))
+    _make_bin(tmp_path, 426, mtime=ended + timedelta(hours=5))
+    _make_bin(tmp_path, 427, mtime=ended + timedelta(hours=7))
+    _write_lastlog(tmp_path, 427)
+    record = {
+        "started_at": (ended - timedelta(hours=9)).isoformat(),
+        "ended_at": ended.isoformat(),
+        "bin_log_start_num": 422,
+    }
+
+    paths = binlog.select_bin_logs_for_dive(record, logs_dir=tmp_path)
+
+    assert [p.name for p in paths] == ["00000423.BIN", "00000424.BIN", "00000425.BIN"]
+
+
 def test_select_skips_zero_byte(tmp_path: Path) -> None:
     now = datetime.now(tz=timezone.utc)
     _make_bin(tmp_path, 50, mtime=now, size=0)  # empty

@@ -191,6 +191,18 @@ def test_update_active_dive_record_marks_processing_pending(tmp_path):
     assert record["processing_state"] == "pending"
 
 
+def test_closing_a_dive_records_the_autopilot_log_number(tmp_path, monkeypatch):
+    import doris.services.dive_records as dive_records
+
+    dives = tmp_path / "dives"
+    dive_file = _write_dive(dives, 3)
+    monkeypatch.setattr(dive_records, "read_lastlog_num", lambda: 424)
+
+    update_active_dive_record(dives, "completed")
+
+    assert json.loads(dive_file.read_text())["bin_log_end_num"] == 424
+
+
 def test_terminal_mission_status_is_not_overwritten(tmp_path):
     path = tmp_path / "mission_state.json"
     path.write_text(json.dumps({"status": "completed", "completed_at": "then"}))

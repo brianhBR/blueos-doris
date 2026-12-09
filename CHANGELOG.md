@@ -15,6 +15,10 @@
   the SD card. It also refuses to start, or stops cleanly, when the SD card
   falls below 4 GB free. The home screen warns before deploying without a
   flash drive.
+- Autopilot logs archived with a dive stop at the dive's end. The dive record
+  now saves the autopilot's log number when the dive closes, so reprocessing
+  later no longer sweeps in every arm cycle since. Dives closed before this
+  change are cut at the first log still being written after the dive ended.
 - RadCam Spy session logs are downloaded from the extension's
   `/api/logs/<name>/download` route; the bare route only accepts DELETE.
 

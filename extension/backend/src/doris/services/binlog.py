@@ -14,10 +14,12 @@ visible at :data:`BINLOG_DIR` ``/tmp/storage/firmware/logs``.
 Selection rules (see :func:`select_bin_logs_for_dive`):
 
 1. Primary: every BIN whose log number is in
-   ``[bin_log_start_num + 1, current_LASTLOG]`` (range captured at dive
-   start).  ``bin_log_start_num + 1`` because the LASTLOG read at dive
-   start is the *previous* completed log; the dive's own arm cycle bumps
-   the counter by at least one.
+   ``[bin_log_start_num + 1, bin_log_end_num]``, the LASTLOG values read at
+   dive start and close.  ``bin_log_start_num + 1`` because the LASTLOG read
+   at dive start is the *previous* completed log; the dive's own arm cycle
+   bumps the counter by at least one.  Dives closed before the end number
+   was recorded use the current LASTLOG, cut at the first log still written
+   after the dive ended.
 2. Fallback (no ``bin_log_start_num`` recorded, e.g. a legacy dive or
    the LASTLOG file was unreadable): pick BIN files whose *active write
    interval* overlaps the dive window.  A BIN file ``N`` has been
@@ -130,14 +132,44 @@ def _parse_iso_to_utc(value: object) -> datetime | None:
     return dt.astimezone(timezone.utc)
 
 
-def _bin_log_start_num(record: dict) -> int | None:
-    raw = record.get("bin_log_start_num")
+def _record_int(record: dict, key: str) -> int | None:
+    raw = record.get(key)
     if raw is None:
         return None
     try:
         return int(raw)
     except (TypeError, ValueError):
         return None
+
+
+def _bin_log_start_num(record: dict) -> int | None:
+    return _record_int(record, "bin_log_start_num")
+
+
+def _drop_logs_after_dive(
+    logs: list[tuple[int, Path]], dive_record: dict
+) -> list[tuple[int, Path]]:
+    """Cut a log range at the first log that was still written after the dive.
+
+    For dives closed without ``bin_log_end_num``, LASTLOG has moved on with
+    every arm cycle since, so the range runs to whatever was logged last.
+    One log finishing after the dive end is kept, since the dive's own arm
+    cycle may still have been writing it, but none after that.
+    """
+    ended = _parse_iso_to_utc(dive_record.get("ended_at"))
+    if ended is None:
+        return logs
+    hi = ended + timedelta(seconds=_FALLBACK_POST_S)
+    kept: list[tuple[int, Path]] = []
+    for num, path in logs:
+        kept.append((num, path))
+        try:
+            mtime = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
+        except OSError:
+            continue
+        if mtime > hi:
+            break
+    return kept
 
 
 def select_bin_logs_for_dive(
@@ -159,7 +191,10 @@ def select_bin_logs_for_dive(
             return False
 
     start_num = _bin_log_start_num(dive_record)
+    end_num = _record_int(dive_record, "bin_log_end_num")
     current = read_lastlog_num(base)
+    if end_num is not None:
+        current = end_num if current is None else min(current, end_num)
 
     primary: list[tuple[int, Path]] = []
     if start_num is not None and current is not None and current > start_num:
@@ -172,6 +207,8 @@ def select_bin_logs_for_dive(
         ]
     if primary:
         primary.sort(key=lambda x: x[0])
+        if end_num is None:
+            primary = _drop_logs_after_dive(primary, dive_record)
         return [p for _, p in primary]
 
     # Fallback: pick BINs whose *active write interval* overlaps the dive window.
