@@ -209,11 +209,16 @@ async def _hotspot_dns_already_running(expected_conf: str) -> bool:
     conf path in its own argv — a ``pgrep -f`` match would either give a
     false positive here, or (worse, for ``pkill -f``) self-terminate the
     spawn pipeline below and abort with exit 255 before dnsmasq launches.
+
+    Liveness is checked via ``/proc/$pid`` rather than ``kill -0``:
+    dnsmasq drops privileges to ``nobody`` while Commander runs as ``pi``,
+    so ``kill -0`` fails with EPERM and the daemon would be respawned on
+    every watchdog tick.
     """
     cmd = (
         f"[ -f {HOTSPOT_DNS_PID} ] && "
         f"_pid=$(cat {HOTSPOT_DNS_PID} 2>/dev/null) && "
-        f'[ -n "$_pid" ] && kill -0 "$_pid" 2>/dev/null && '
+        f'[ -n "$_pid" ] && [ -d "/proc/$_pid" ] && '
         f'tr "\\0" " " < /proc/$_pid/cmdline 2>/dev/null '
         f"| grep -q doris-hotspot-dns"
     )
