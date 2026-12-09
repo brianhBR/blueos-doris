@@ -100,7 +100,13 @@ def _sync_mission_state_from_vehicle(status_dict: dict) -> None:
         ms["status"] = "active"
         ms["activated_at"] = datetime.now(tz=timezone.utc).isoformat()
         changed = True
-    elif st in ("pending", "active") and not active:
+    elif st in ("pending", "active") and not active and status_dict.get("verified"):
+        # Only a status read back from the vehicle can end a dive.  After a
+        # transport power cycle the backend can come up before the autopilot
+        # answers parameter reads, and the dive is still armed in EEPROM
+        # (DORIS_START=1) waiting for the depth gate; guessing "inactive"
+        # there cancelled the record hours before the dive began.
+        #
         # This runs off UI polling, so it can arrive long after the dive ended
         # -- including after the AGT cut power and the operator power cycled on
         # deck, by which point Lua has restarted in CONFIG and reports neither

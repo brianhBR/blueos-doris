@@ -19,6 +19,7 @@ from doris.services.dive_processing import (
     quiesce_dive,
 )
 from doris.services.dive_records import (
+    attach_stamp_to_active_dive,
     set_mission_terminal_status,
     update_active_dive_record,
 )
@@ -215,6 +216,91 @@ def test_missing_stamp_is_inferred_from_recording_folder_after_restart(
     )
 
     assert stamp == "20260727_100929"
+
+
+def test_stamp_is_inferred_from_recording_after_premature_close(
+    tmp_path, monkeypatch
+):
+    """A record cancelled by a transport power cycle still finds its footage.
+
+    The record ended at 05:28 but the vehicle crossed the depth gate and
+    started recording at 07:03, after it was powered back on to deploy.
+    """
+    sub = module.settings.ipcam_recordings_subdir.strip("/").strip()
+    (tmp_path / sub / "dive_20261209_070358").mkdir(parents=True)
+    monkeypatch.setattr(module, "_data_root", lambda: tmp_path)
+    monkeypatch.setattr(
+        module.usb_storage, "get_recording_dir_if_available", lambda _sub: None
+    )
+
+    stamp = _infer_dive_stamp(
+        {
+            "started_at": "2026-12-09T05:12:26+00:00",
+            "ended_at": "2026-12-09T05:28:07+00:00",
+        }
+    )
+
+    assert stamp == "20261209_070358"
+
+
+def test_stamp_inference_stops_at_the_next_dive(tmp_path, monkeypatch):
+    """Footage recorded after the next dive started belongs to that dive."""
+    sub = module.settings.ipcam_recordings_subdir.strip("/").strip()
+    (tmp_path / sub / "dive_20261209_070358").mkdir(parents=True)
+    monkeypatch.setattr(module, "_data_root", lambda: tmp_path)
+    monkeypatch.setattr(
+        module.usb_storage, "get_recording_dir_if_available", lambda _sub: None
+    )
+    dives = tmp_path / "dives"
+    first = _write_dive(dives, 31, started_at="2026-12-09T05:12:26+00:00")
+    _write_dive(dives, 32, started_at="2026-12-09T06:00:00+00:00")
+
+    stamp = _infer_dive_stamp(
+        json.loads(first.read_text()), module._next_dive_start(first)
+    )
+
+    assert stamp is None
+
+
+def test_next_dive_start_ignores_earlier_dives(tmp_path):
+    dives = tmp_path / "dives"
+    _write_dive(dives, 30, started_at="2026-12-03T07:32:31+00:00")
+    target = _write_dive(dives, 31, started_at="2026-12-09T05:12:26+00:00")
+
+    assert module._next_dive_start(target) is None
+
+    _write_dive(dives, 33, started_at="2026-12-11T00:00:00+00:00")
+    _write_dive(dives, 32, started_at="2026-12-10T00:00:00+00:00")
+
+    assert module._next_dive_start(target) == datetime(
+        2026, 12, 10, tzinfo=timezone.utc
+    )
+
+
+def test_recording_start_stamps_the_active_dive(tmp_path):
+    dives = tmp_path / "dives"
+    _write_dive(dives, 30, status="completed")
+    active = _write_dive(dives, 31)
+
+    assert attach_stamp_to_active_dive(dives, "20261209_070358") == active
+    assert json.loads(active.read_text())["dive_stamp"] == "20261209_070358"
+
+
+def test_recording_start_never_replaces_a_stamp(tmp_path):
+    """Each interval cycle restarts the recorder; the first stamp wins."""
+    dives = tmp_path / "dives"
+    active = _write_dive(dives, 31, dive_stamp="20261209_070358")
+
+    assert attach_stamp_to_active_dive(dives, "20261209_090000") is None
+    assert json.loads(active.read_text())["dive_stamp"] == "20261209_070358"
+
+
+def test_recording_start_without_an_active_dive_writes_nothing(tmp_path):
+    dives = tmp_path / "dives"
+    closed = _write_dive(dives, 31, status="cancelled")
+
+    assert attach_stamp_to_active_dive(dives, "20261209_070358") is None
+    assert "dive_stamp" not in json.loads(closed.read_text())
 
 
 # ── job runner ────────────────────────────────────────────────────────────

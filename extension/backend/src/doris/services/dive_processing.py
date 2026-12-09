@@ -547,12 +547,38 @@ def _resolve_dive_dir(stamp: str | None) -> Path | None:
 _RECORDING_DIR_RE = re.compile(r"^dive_(\d{8}_\d{6})$")
 
 
-def _infer_dive_stamp(record: dict) -> str | None:
-    """Recover a missing stamp from a recording folder inside the dive window."""
-    started = _parse_iso(record.get("started_at"))
-    ended = _parse_iso(record.get("ended_at"))
-    if started is None or ended is None:
+def _next_dive_start(dive_file: Path) -> datetime | None:
+    """Start time of the earliest dive record numbered after ``dive_file``."""
+    match = re.match(r"^dive_(\d{4})$", dive_file.stem)
+    if match is None:
         return None
+    num = int(match.group(1))
+    starts: list[datetime] = []
+    for other in dive_file.parent.glob("dive_*.json"):
+        other_match = re.match(r"^dive_(\d{4})$", other.stem)
+        if other_match is None or int(other_match.group(1)) <= num:
+            continue
+        try:
+            started = _parse_iso(json.loads(other.read_text()).get("started_at"))
+        except (OSError, ValueError):
+            continue
+        if started is not None:
+            starts.append(started)
+    return min(starts) if starts else None
+
+
+def _infer_dive_stamp(record: dict, until: datetime | None = None) -> str | None:
+    """Recover a missing stamp from the first recording made during the dive.
+
+    The search runs from the dive's start to ``until`` (the next dive's start,
+    or now), not to ``ended_at``: a record can be closed before the vehicle
+    actually dives, e.g. after a transport power cycle, and its footage then
+    starts hours after the recorded end.
+    """
+    started = _parse_iso(record.get("started_at"))
+    if started is None:
+        return None
+    ended = until or datetime.now(tz=timezone.utc)
 
     sub = settings.ipcam_recordings_subdir.strip("/").strip()
     bases: list[Path] = []
@@ -734,7 +760,7 @@ class DiveProcessingService:
         stamp = (
             record.get("dive_stamp")
             or _recorder_base_stamp()
-            or _infer_dive_stamp(record)
+            or _infer_dive_stamp(record, _next_dive_start(ctx["dive_file"]))
         )
         if stamp and not record.get("dive_stamp"):
             record["dive_stamp"] = stamp

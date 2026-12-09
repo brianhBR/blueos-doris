@@ -147,6 +147,30 @@ def _latest_active_dive_file(dives_dir: Path) -> Path | None:
     return None
 
 
+def attach_stamp_to_active_dive(dives_dir: Path, stamp: str) -> Path | None:
+    """Record the recorder's dive stamp on the active dive, if it has none.
+
+    Quiesce also stamps the record, but only when the dive ends cleanly; a
+    power cut or a missed shutdown handshake would leave the footage with no
+    link to its dive.  Stamping when recording starts closes that gap.  An
+    existing stamp is never replaced.  Returns the file written, or None.
+    """
+    target = _latest_active_dive_file(dives_dir)
+    if target is None:
+        return None
+    try:
+        record = json.loads(target.read_text())
+    except Exception as e:
+        logger.warning("attach_stamp: unreadable %s: %s", target.name, e)
+        return None
+    if record.get("dive_stamp"):
+        return None
+    record["dive_stamp"] = stamp
+    write_json_atomic(target, record)
+    logger.info("Dive stamp %s attached to %s", stamp, target.name)
+    return target
+
+
 def append_camera_sample_to_dive(
     dives_dir: Path, sample: dict, *, dive_file: Path | None = None
 ) -> Path | None:
