@@ -2,6 +2,10 @@
 
 ## bh-0.6
 
+- Bench mode is removed. Every AGT shutdown request is now honored: BlueOS
+  disarms, closes the dive, sends `PWR_ACK` and powers off. The AGT card
+  toggle, the `/api/v1/artemis/shutdown-policy` routes and the
+  `DORIS_AGT_SHUTDOWN_ENABLED` setting are gone.
 - Recovery remains armed until the AGT finishes its three-minute surface dwell
   and asserts `PWR_SHDN`. This keeps ArduPilot's MCAP and BIN logs open for the
   full dwell. BlueOS then commands and verifies disarm before quiescing the
