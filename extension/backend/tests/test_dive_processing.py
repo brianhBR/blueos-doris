@@ -759,6 +759,45 @@ def test_radcam_collection_returns_none_without_the_mount(tmp_path, monkeypatch)
     assert result is None
 
 
+def test_radcam_http_collection_downloads_overlapping_sessions(tmp_path, monkeypatch):
+    """Matches the RadCam Spy routes, where a bare /api/logs/<name> is DELETE only."""
+    import httpx
+
+    during = "radcam_20260727_100500.ndjson"
+    before = "radcam_20260720_080000.ndjson"
+    listing = {
+        "logs": [
+            {"name": during, "modified": "2026-07-27T10:30:00.123456"},
+            {"name": before, "modified": "2026-07-20T08:30:00.000000"},
+        ]
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/api/logs":
+            return httpx.Response(200, json=listing)
+        if request.method == "GET" and request.url.path == f"/api/logs/{during}/download":
+            return httpx.Response(200, content=b'{"t":1}\n')
+        return httpx.Response(405)
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        module.httpx,
+        "AsyncClient",
+        lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw),
+    )
+    service = DiveProcessingService()
+    start = datetime(2026, 7, 27, 10, 0, tzinfo=timezone.utc)
+    dest = tmp_path / "out"
+
+    names = asyncio.run(
+        service._collect_radcam_over_http(start, start + timedelta(hours=1), dest)
+    )
+
+    assert names == [during]
+    assert (dest / during).read_bytes() == b'{"t":1}\n'
+    assert not (dest / before).exists()
+
+
 class _FakeRecorder:
     """Stand-in for services.ip_camera_recorder during quiesce."""
 

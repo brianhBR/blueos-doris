@@ -967,7 +967,7 @@ class DiveProcessingService:
                     hi = session_end or session_start
                     if lo > end or hi < start:
                         continue
-                    body = await client.get(f"{base}/api/logs/{name}")
+                    body = await client.get(f"{base}/api/logs/{name}/download")
                     body.raise_for_status()
                     if not body.content:
                         continue
