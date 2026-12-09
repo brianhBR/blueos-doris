@@ -2,6 +2,10 @@
 
 ## bh-0.6
 
+- The time-sync state moved to `configurations/.timesync_state`. As
+  `timesync_state.json` it was listed as a deployment configuration and logged
+  `Skipping invalid config file` every few seconds. The old file is read once
+  and removed.
 - Recovery remains armed until the AGT finishes its three-minute surface dwell
   and asserts `PWR_SHDN`. This keeps ArduPilot's MCAP and BIN logs open for the
   full dwell. BlueOS then commands and verifies disarm before quiescing the
