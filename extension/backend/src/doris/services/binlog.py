@@ -41,7 +41,7 @@ from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import usb_storage
+from . import usb_layout
 
 logger = logging.getLogger(__name__)
 
@@ -333,8 +333,13 @@ async def archive_dive_bin_logs(
     dive_file: Path,
     *,
     logs_dir: Path | None = None,
+    dest_dir: Path | None = None,
 ) -> dict:
-    """Locate this dive's BIN log(s), copy them to USB, update the record.
+    """Locate this dive's BIN log(s), copy them out, update the record.
+
+    ``dest_dir`` defaults to the dive's ``System Logs/autopilot`` folder on
+    the USB stick; post-dive processing passes the folder it is filling,
+    which is on the vehicle when no stick is mounted.
 
     Idempotent: re-running replaces ``bin_log_files`` / ``bin_log_status``
     with the latest result.  Returns a JSON-friendly status dict.
@@ -356,19 +361,25 @@ async def archive_dive_bin_logs(
         return {"status": "no_match", "files": []}
 
     slug = slug_for_dive(record, dive_file)
-    # Mission product: live with the rest of this dive, not in a shared binlogs/.
-    usb_dir = usb_storage.get_recording_dir_if_available(f"dives/{slug}/autopilot")
-    if usb_dir is None:
-        logger.warning(
-            "BIN archive: USB unavailable; skipping copy for %s (%d files matched)",
-            dive_file.name,
-            len(src_paths),
+    if dest_dir is None:
+        usb_root = usb_layout.usb_root()
+        if usb_root is None:
+            logger.warning(
+                "BIN archive: USB unavailable; skipping copy for %s (%d files matched)",
+                dive_file.name,
+                len(src_paths),
+            )
+            _set_archive_status(record, status="skipped_no_usb", files=[])
+            _write_record(dive_file, record)
+            return {"status": "skipped_no_usb", "matched": len(src_paths)}
+        dest_dir = (
+            usb_root
+            / usb_layout.bundle_dir_name(record, dive_file)
+            / usb_layout.SYSTEM_LOGS
+            / usb_layout.AUTOPILOT
         )
-        _set_archive_status(record, status="skipped_no_usb", files=[])
-        _write_record(dive_file, record)
-        return {"status": "skipped_no_usb", "matched": len(src_paths)}
 
-    dest_root = Path(usb_dir)
+    dest_root = dest_dir
 
     written: list[str] = []
     last_error: str | None = None

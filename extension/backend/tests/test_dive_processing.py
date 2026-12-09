@@ -32,6 +32,17 @@ def _set_mtime(path: Path, when: datetime) -> None:
     os.utime(path, (stamp, stamp))
 
 
+def _no_usb(monkeypatch, data_root: Path) -> None:
+    monkeypatch.setattr(module, "_data_root", lambda: data_root)
+    monkeypatch.setattr(module.usb_layout, "data_root", lambda: data_root)
+    monkeypatch.setattr(module.usb_layout, "usb_root", lambda: None)
+
+
+def _with_usb(monkeypatch, data_root: Path, usb_doris: Path) -> None:
+    _no_usb(monkeypatch, data_root)
+    monkeypatch.setattr(module.usb_layout, "usb_root", lambda: usb_doris)
+
+
 def _write_dive(dives_dir: Path, num: int, **fields) -> Path:
     dives_dir.mkdir(parents=True, exist_ok=True)
     record = {
@@ -203,10 +214,7 @@ def test_missing_stamp_is_inferred_from_recording_folder_after_restart(
     recording_dir = tmp_path / sub / "dive_20260727_100929"
     recording_dir.mkdir(parents=True)
     (recording_dir / "segment.ts").write_bytes(b"video")
-    monkeypatch.setattr(module, "_data_root", lambda: tmp_path)
-    monkeypatch.setattr(
-        module.usb_storage, "get_recording_dir_if_available", lambda _sub: None
-    )
+    _no_usb(monkeypatch, tmp_path)
 
     stamp = _infer_dive_stamp(
         {
@@ -228,10 +236,7 @@ def test_stamp_is_inferred_from_recording_after_premature_close(
     """
     sub = module.settings.ipcam_recordings_subdir.strip("/").strip()
     (tmp_path / sub / "dive_20261209_070358").mkdir(parents=True)
-    monkeypatch.setattr(module, "_data_root", lambda: tmp_path)
-    monkeypatch.setattr(
-        module.usb_storage, "get_recording_dir_if_available", lambda _sub: None
-    )
+    _no_usb(monkeypatch, tmp_path)
 
     stamp = _infer_dive_stamp(
         {
@@ -247,10 +252,7 @@ def test_stamp_inference_stops_at_the_next_dive(tmp_path, monkeypatch):
     """Footage recorded after the next dive started belongs to that dive."""
     sub = module.settings.ipcam_recordings_subdir.strip("/").strip()
     (tmp_path / sub / "dive_20261209_070358").mkdir(parents=True)
-    monkeypatch.setattr(module, "_data_root", lambda: tmp_path)
-    monkeypatch.setattr(
-        module.usb_storage, "get_recording_dir_if_available", lambda _sub: None
-    )
+    _no_usb(monkeypatch, tmp_path)
     dives = tmp_path / "dives"
     first = _write_dive(dives, 31, started_at="2026-12-09T05:12:26+00:00")
     _write_dive(dives, 32, started_at="2026-12-09T06:00:00+00:00")
@@ -615,13 +617,14 @@ def test_verify_usb_rejects_a_file_that_never_landed(tmp_path):
 # ── dive folder resolution ────────────────────────────────────────────────
 
 
-def _make_ipcam_root(tmp_path, monkeypatch):
-    """Point the resolver at an isolated internal recordings tree."""
-    sub = module.settings.ipcam_recordings_subdir.strip("/").strip()
-    data_root = tmp_path / "data"
-    (data_root / sub).mkdir(parents=True, exist_ok=True)
-    monkeypatch.setattr(module, "_data_root", lambda: data_root)
-    return data_root / sub
+_STAMP = "20260817_231959"
+
+
+def _recording(base: Path) -> Path:
+    dive = base / f"dive_{_STAMP}"
+    dive.mkdir(parents=True)
+    (dive / "on_bottom.ts").write_bytes(b"segment")
+    return dive
 
 
 def test_resolve_dive_dir_prefers_usb_where_the_recorder_wrote(tmp_path, monkeypatch):
@@ -630,58 +633,45 @@ def test_resolve_dive_dir_prefers_usb_where_the_recorder_wrote(tmp_path, monkeyp
     This is the regression: preflight used to look only internally, so a USB
     dive reported "no dive recording folder" and skipped the log/media steps.
     """
-    _make_ipcam_root(tmp_path, monkeypatch)
-    sub = module.settings.ipcam_recordings_subdir.strip("/").strip()
-    usb_base = tmp_path / "usb" / sub
-    usb_dive = usb_base / "dive_20260817_231959"
-    usb_dive.mkdir(parents=True)
-    (usb_dive / "on_bottom.ts").write_bytes(b"segment")
+    data, usb = tmp_path / "data", tmp_path / "usb" / "DORIS"
+    _with_usb(monkeypatch, data, usb)
+    usb_dive = _recording(usb / "Unprocessed")
+    _recording(data / "userdata" / "DORIS" / "Unprocessed")
 
-    monkeypatch.setattr(
-        module.usb_storage, "get_recording_dir_if_available", lambda _sub: str(usb_base)
-    )
-
-    assert _resolve_dive_dir("20260817_231959") == usb_dive
+    assert _resolve_dive_dir(_STAMP) == usb_dive
 
 
 def test_resolve_dive_dir_falls_back_to_internal_without_usb(tmp_path, monkeypatch):
-    ipcam_root = _make_ipcam_root(tmp_path, monkeypatch)
-    internal_dive = ipcam_root / "dive_20260817_231959"
-    internal_dive.mkdir(parents=True)
-    (internal_dive / "on_bottom.ts").write_bytes(b"segment")
+    data = tmp_path / "data"
+    _no_usb(monkeypatch, data)
+    internal_dive = _recording(data / "userdata" / "DORIS" / "Unprocessed")
 
-    monkeypatch.setattr(
-        module.usb_storage, "get_recording_dir_if_available", lambda _sub: None
-    )
+    assert _resolve_dive_dir(_STAMP) == internal_dive
 
-    assert _resolve_dive_dir("20260817_231959") == internal_dive
+
+def test_resolve_dive_dir_finds_recordings_from_older_builds(tmp_path, monkeypatch):
+    data = tmp_path / "data"
+    _no_usb(monkeypatch, data)
+    sub = module.settings.ipcam_recordings_subdir.strip("/").strip()
+    legacy_dive = _recording(data / sub)
+
+    assert _resolve_dive_dir(_STAMP) == legacy_dive
 
 
 def test_resolve_dive_dir_prefers_the_root_that_holds_content(tmp_path, monkeypatch):
     """A bare USB dir (stick swapped) must not shadow segments left internally."""
-    ipcam_root = _make_ipcam_root(tmp_path, monkeypatch)
-    internal_dive = ipcam_root / "dive_20260817_231959"
-    internal_dive.mkdir(parents=True)
-    (internal_dive / "on_bottom.ts").write_bytes(b"segment")
+    data, usb = tmp_path / "data", tmp_path / "usb" / "DORIS"
+    _with_usb(monkeypatch, data, usb)
+    internal_dive = _recording(data / "userdata" / "DORIS" / "Unprocessed")
+    (usb / "Unprocessed" / f"dive_{_STAMP}").mkdir(parents=True)  # empty
 
-    sub = module.settings.ipcam_recordings_subdir.strip("/").strip()
-    usb_base = tmp_path / "usb" / sub
-    (usb_base / "dive_20260817_231959").mkdir(parents=True)  # empty
-
-    monkeypatch.setattr(
-        module.usb_storage, "get_recording_dir_if_available", lambda _sub: str(usb_base)
-    )
-
-    assert _resolve_dive_dir("20260817_231959") == internal_dive
+    assert _resolve_dive_dir(_STAMP) == internal_dive
 
 
 def test_resolve_dive_dir_none_when_missing_everywhere(tmp_path, monkeypatch):
-    _make_ipcam_root(tmp_path, monkeypatch)
-    monkeypatch.setattr(
-        module.usb_storage, "get_recording_dir_if_available", lambda _sub: None
-    )
+    _no_usb(monkeypatch, tmp_path / "data")
 
-    assert _resolve_dive_dir("20260817_231959") is None
+    assert _resolve_dive_dir(_STAMP) is None
     assert _resolve_dive_dir(None) is None
 
 
@@ -821,75 +811,129 @@ class _FakeRecorder:
         return None
 
 
-def test_release_working_dir_only_after_copies_match(tmp_path: Path) -> None:
-    doris = tmp_path / "DORIS"
-    usb_dir = doris / "dives" / "reef"
-    work = doris / "userdata" / "ipcam_recordings" / "dive_20260101_000000"
-    (usb_dir / "video").mkdir(parents=True)
-    (work / "logs").mkdir(parents=True)
-    (work / "clip.mp4").write_bytes(b"video")
-    (usb_dir / "video" / "clip.mp4").write_bytes(b"video")
-    (work / "logs" / "doris.log").write_bytes(b"log")
-    system = doris / "system" / "logs" / "reef"
-    system.mkdir(parents=True)
-    (system / "doris.log").write_bytes(b"log")
-
-    released = _release_copied_working_dir(
-        {"dive_dir": work, "usb_dir": usb_dir, "slug": "reef"}
-    )
-
-    assert released == work.name
-    assert not work.exists()
-
-
-def test_release_accepts_a_stale_finalize_log_snapshot(tmp_path: Path) -> None:
-    """Finalize's doris.log snapshot is older and smaller than the system copy."""
-    doris = tmp_path / "DORIS"
-    usb_dir = doris / "dives" / "reef"
-    work = doris / "userdata" / "ipcam_recordings" / "dive_20260101_000000"
-    (work / "logs").mkdir(parents=True)
-    usb_dir.mkdir(parents=True)
-    (work / "logs" / "doris.log").write_bytes(b"log")
-    system = doris / "system" / "logs" / "reef"
-    system.mkdir(parents=True)
-    (system / "doris.log").write_bytes(b"log plus later lines")
-
-    released = _release_copied_working_dir(
-        {"dive_dir": work, "usb_dir": usb_dir, "slug": "reef"}
-    )
-
-    assert released == work.name
-
-
-def test_release_ignores_files_a_desktop_os_left_behind(tmp_path: Path) -> None:
-    doris = tmp_path / "DORIS"
-    usb_dir = doris / "dives" / "reef"
-    work = doris / "userdata" / "ipcam_recordings" / "dive_20260101_000000"
+def _stick(tmp_path: Path, monkeypatch) -> tuple[Path, Path, Path]:
+    """A stick with a recording workspace and the dive's dated folder."""
+    usb = tmp_path / "usb" / "DORIS"
+    _with_usb(monkeypatch, tmp_path / "data", usb)
+    work = usb / "Unprocessed" / "dive_20260101_000000"
+    bundle = usb / "2026-01-01_Reef"
     work.mkdir(parents=True)
-    usb_dir.mkdir(parents=True)
+    bundle.mkdir(parents=True)
+    return usb, work, bundle
+
+
+def test_release_working_dir_only_after_copies_match(tmp_path, monkeypatch) -> None:
+    usb, work, bundle = _stick(tmp_path, monkeypatch)
+    (work / "logs").mkdir()
+    (work / "radcam_clip.mp4").write_bytes(b"video")
+    (bundle / "clip.mp4").write_bytes(b"vid")
+    (work / "logs" / "doris.log").write_bytes(b"log")
+    extension = bundle / "System Logs" / "extension"
+    extension.mkdir(parents=True)
+    (extension / "doris.log").write_bytes(b"log")
+    ctx = {"dive_dir": work, "bundle_dir": bundle}
+
+    assert _release_copied_working_dir(ctx) is None
+    assert work.is_dir()
+
+    (bundle / "clip.mp4").write_bytes(b"video")
+    assert _release_copied_working_dir(ctx) == work.name
+    assert not work.exists()
+    # The empty Unprocessed folder goes with its last recording.
+    assert not (usb / "Unprocessed").exists()
+
+
+def test_release_accepts_a_stale_finalize_log_snapshot(tmp_path, monkeypatch) -> None:
+    """Finalize's doris.log snapshot is older and smaller than the later copy."""
+    _, work, bundle = _stick(tmp_path, monkeypatch)
+    (work / "logs").mkdir()
+    (work / "logs" / "doris.log").write_bytes(b"log")
+    (work / "logs" / "dmesg.log").write_bytes(b"kernel")
+    logs = bundle / "System Logs"
+    (logs / "extension").mkdir(parents=True)
+    (logs / "kernel").mkdir(parents=True)
+    (logs / "extension" / "doris.log").write_bytes(b"log plus later lines")
+    (logs / "kernel" / "dmesg.log").write_bytes(b"kernel plus more")
+
+    released = _release_copied_working_dir({"dive_dir": work, "bundle_dir": bundle})
+
+    assert released == work.name
+
+
+def test_release_ignores_files_a_desktop_os_left_behind(tmp_path, monkeypatch) -> None:
+    _, work, bundle = _stick(tmp_path, monkeypatch)
     (work / "._clip.mp4").write_bytes(b"mac metadata")
     (work / ".DS_Store").write_bytes(b"finder")
 
-    released = _release_copied_working_dir(
-        {"dive_dir": work, "usb_dir": usb_dir, "slug": "reef"}
-    )
+    released = _release_copied_working_dir({"dive_dir": work, "bundle_dir": bundle})
 
     assert released == work.name
 
 
-def test_media_leaves_macos_sidecars_out_of_the_video_folder(tmp_path: Path) -> None:
-    doris = tmp_path / "DORIS"
-    usb_dir = doris / "dives" / "reef"
-    work = doris / "userdata" / "ipcam_recordings" / "dive_20260101_000000"
+def test_release_removes_a_vehicle_workspace_copied_to_the_stick(
+    tmp_path, monkeypatch
+) -> None:
+    """Verified copies on the stick free the SD card."""
+    data = tmp_path / "data"
+    usb = tmp_path / "usb" / "DORIS"
+    _with_usb(monkeypatch, data, usb)
+    work = data / "userdata" / "DORIS" / "Unprocessed" / "dive_20260101_000000"
     work.mkdir(parents=True)
+    (work / "radcam_clip.mp4").write_bytes(b"video")
+    bundle = usb / "2026-01-01_Reef"
+    bundle.mkdir(parents=True)
+    (bundle / "clip.mp4").write_bytes(b"video")
+
+    released = _release_copied_working_dir({"dive_dir": work, "bundle_dir": bundle})
+
+    assert released == work.name
+    assert not work.parent.exists()
+    assert (data / "userdata" / "DORIS").is_dir()
+
+
+def test_release_prunes_the_old_workspace_folders_on_the_stick(
+    tmp_path, monkeypatch
+) -> None:
+    usb = tmp_path / "usb" / "DORIS"
+    _with_usb(monkeypatch, tmp_path / "data", usb)
+    sub = module.settings.ipcam_recordings_subdir.strip("/").strip()
+    work = usb / sub / "dive_20260101_000000"
+    work.mkdir(parents=True)
+    bundle = usb / "2026-01-01_Reef"
+    bundle.mkdir()
+
+    assert _release_copied_working_dir({"dive_dir": work, "bundle_dir": bundle})
+    assert not (usb / "userdata").exists()
+
+
+def test_release_leaves_folders_outside_the_recording_areas(
+    tmp_path, monkeypatch
+) -> None:
+    _, _, bundle = _stick(tmp_path, monkeypatch)
+    elsewhere = tmp_path / "elsewhere" / "dive_x"
+    elsewhere.mkdir(parents=True)
+    (elsewhere / "clip.mp4").write_bytes(b"video")
+    (bundle / "clip.mp4").write_bytes(b"video")
+
+    assert (
+        _release_copied_working_dir({"dive_dir": elsewhere, "bundle_dir": bundle})
+        is None
+    )
+    assert (elsewhere / "clip.mp4").is_file()
+
+
+def test_media_leaves_macos_sidecars_out_of_the_dive_folder(
+    tmp_path, monkeypatch
+) -> None:
+    _, work, bundle = _stick(tmp_path, monkeypatch)
     (work / "clip.mp4").write_bytes(b"video")
     (work / "._clip.mp4").write_bytes(b"mac metadata")
-    ctx = {"dive_dir": work, "usb_dir": usb_dir, "copied": []}
+    ctx = {"dive_dir": work, "bundle_dir": bundle, "copied": []}
 
     detail = asyncio.run(DiveProcessingService()._step_media(_media_session(), ctx))
 
     assert detail == "1 video(s), 0 photo(s)"
-    assert not (usb_dir / "video" / "._clip.mp4").exists()
+    assert not (bundle / "._clip.mp4").exists()
 
 
 def _media_session() -> "module.ProcessingSession":
@@ -899,56 +943,83 @@ def _media_session() -> "module.ProcessingSession":
     )
 
 
-def test_media_moves_videos_into_the_dive_folder_on_the_same_stick(
-    tmp_path: Path,
+def test_media_puts_science_files_at_the_top_of_the_dive_folder(
+    tmp_path, monkeypatch
 ) -> None:
-    doris = tmp_path / "DORIS"
-    usb_dir = doris / "dives" / "reef"
-    work = doris / "userdata" / "ipcam_recordings" / "dive_20260101_000000"
-    (work / "photos").mkdir(parents=True)
-    (work / "clip.mp4").write_bytes(b"video")
-    (work / "photos" / "shot.jpg").write_bytes(b"jpg")
+    _, work, bundle = _stick(tmp_path, monkeypatch)
+    (work / "photos").mkdir()
+    (work / "radcam_on_bottom.mp4").write_bytes(b"video")
+    (work / "photos" / "radcam_shot.jpg").write_bytes(b"jpg")
     (work / "stream_log.jsonl").write_text("{}\n")
-    ctx = {"dive_dir": work, "usb_dir": usb_dir, "copied": []}
+    ctx = {"dive_dir": work, "bundle_dir": bundle, "copied": []}
 
     detail = asyncio.run(DiveProcessingService()._step_media(_media_session(), ctx))
 
     assert detail == "1 video(s), 1 photo(s)"
-    assert (usb_dir / "video" / "clip.mp4").read_bytes() == b"video"
-    assert (usb_dir / "photos" / "shot.jpg").is_file()
-    assert (usb_dir / "camera" / "stream_log.jsonl").is_file()
-    assert not (work / "clip.mp4").exists()
-    assert (usb_dir / "video" / "clip.mp4", 5) in ctx["copied"]
+    assert (bundle / "on_bottom.mp4").read_bytes() == b"video"
+    assert (bundle / "shot.jpg").is_file()
+    assert (bundle / "System Logs" / "camera" / "stream_log.jsonl").is_file()
+    # Same stick, so the video was moved rather than copied.
+    assert not (work / "radcam_on_bottom.mp4").exists()
+    assert (bundle / "on_bottom.mp4", 5) in ctx["copied"]
 
 
 def test_media_copies_internal_recordings_to_another_filesystem(
     tmp_path: Path, monkeypatch
 ) -> None:
-    usb_dir = tmp_path / "usb" / "DORIS" / "dives" / "reef"
+    bundle = tmp_path / "usb" / "DORIS" / "2026-01-01_Reef"
     internal = tmp_path / "internal" / "dive_20260101_000000"
     internal.mkdir(parents=True)
     (internal / "clip.mp4").write_bytes(b"video")
     monkeypatch.setattr(module, "_same_filesystem", lambda a, b: False)
-    ctx = {"dive_dir": internal, "usb_dir": usb_dir, "copied": []}
+    ctx = {"dive_dir": internal, "bundle_dir": bundle, "copied": []}
 
     asyncio.run(DiveProcessingService()._step_media(_media_session(), ctx))
 
-    assert (usb_dir / "video" / "clip.mp4").is_file()
+    assert (bundle / "clip.mp4").is_file()
     assert (internal / "clip.mp4").is_file()
 
 
-def test_release_leaves_internal_recordings(tmp_path: Path) -> None:
-    usb_dir = tmp_path / "DORIS" / "dives" / "reef"
-    usb_dir.mkdir(parents=True)
-    internal = tmp_path / "internal" / "dive_x"
-    internal.mkdir(parents=True)
-    (internal / "clip.mp4").write_bytes(b"video")
-    (usb_dir / "clip.mp4").write_bytes(b"video")
+def test_transfer_moves_a_dive_saved_on_the_vehicle_to_the_stick(tmp_path) -> None:
+    """The vehicle's copy goes only after every file on the stick verifies."""
+    saved = tmp_path / "data" / "userdata" / "DORIS" / "2026-01-01_Reef"
+    (saved / "System Logs" / "autopilot").mkdir(parents=True)
+    (saved / "on_bottom.mp4").write_bytes(b"video")
+    (saved / "System Logs" / "autopilot" / "00000001.BIN").write_bytes(b"bin")
+    (saved / ".DS_Store").write_bytes(b"finder")
+    bundle = tmp_path / "usb" / "DORIS" / "2026-01-01_Reef"
+    ctx = {"bundle_dir": bundle, "on_usb": True, "transfer_source": saved, "copied": []}
+    service = DiveProcessingService()
 
-    assert (
-        _release_copied_working_dir(
-            {"dive_dir": internal, "usb_dir": usb_dir, "slug": "reef"}
-        )
-        is None
-    )
-    assert (internal / "clip.mp4").is_file()
+    detail = asyncio.run(service._step_transfer(_media_session(), ctx))
+
+    assert detail == "2 file(s) copied from the vehicle"
+    assert (bundle / "on_bottom.mp4").read_bytes() == b"video"
+    assert (bundle / "System Logs" / "autopilot" / "00000001.BIN").is_file()
+    assert saved.is_dir()
+
+    detail = asyncio.run(service._step_verify_usb(_media_session(), ctx))
+
+    assert "removed 2026-01-01_Reef from the vehicle" in detail
+    assert not saved.exists()
+
+
+def test_transfer_keeps_the_vehicle_copy_when_verify_fails(tmp_path) -> None:
+    saved = tmp_path / "data" / "userdata" / "DORIS" / "2026-01-01_Reef"
+    saved.mkdir(parents=True)
+    (saved / "on_bottom.mp4").write_bytes(b"video")
+    bundle = tmp_path / "usb" / "DORIS" / "2026-01-01_Reef"
+    ctx = {"bundle_dir": bundle, "on_usb": True, "transfer_source": saved, "copied": []}
+    service = DiveProcessingService()
+    asyncio.run(service._step_transfer(_media_session(), ctx))
+    (bundle / "on_bottom.mp4").write_bytes(b"vid")
+
+    with pytest.raises(OSError, match="truncated"):
+        asyncio.run(service._step_verify_usb(_media_session(), ctx))
+    assert (saved / "on_bottom.mp4").is_file()
+
+
+def test_transfer_skips_without_a_stick() -> None:
+    ctx = {"on_usb": False, "transfer_source": None}
+    with pytest.raises(StepSkipped, match="no USB stick"):
+        asyncio.run(DiveProcessingService()._step_transfer(_media_session(), ctx))

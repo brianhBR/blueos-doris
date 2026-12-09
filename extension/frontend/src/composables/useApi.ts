@@ -40,6 +40,8 @@ export interface StorageInfo {
   available_gb: number
   used_percent: number
   storage_type?: string
+  /** Where a new recording would be written. */
+  recording_target?: 'usb' | 'internal'
 }
 
 export interface SafeSurfaceStatus {
@@ -989,6 +991,10 @@ export interface DiveProcessingSession {
   success: boolean
   error: string | null
   safe_to_remove_usb: boolean
+  /** "usb" or "internal" once preflight has chosen where the dive goes. */
+  saved_to: 'usb' | 'internal' | null
+  /** The dive's output folder. */
+  output_dir: string | null
   /** Only the lines from the requested `from_line` onward. */
   lines: string[]
   total_lines: number

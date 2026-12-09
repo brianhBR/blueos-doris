@@ -1,5 +1,6 @@
 """System information service."""
 
+import asyncio
 import logging
 import os
 from pathlib import Path
@@ -8,7 +9,7 @@ import httpx
 
 from ..config import blueos_services
 from ..models.system import BatteryInfo, LocationInfo, StorageInfo, SystemStatus
-from . import power_model
+from . import power_model, usb_layout
 from .base import BlueOSClient
 from .external_storage import get_migration_status
 from .storage import DATA_ROOT
@@ -180,16 +181,24 @@ class SystemService:
         mount was resolved at creation time and may still point at the
         SD card filesystem.  Falls back to os.statvfs inside the
         container when Commander is unavailable.
+
+        A mounted DORIS flash drive takes precedence, since that is where
+        recordings and processed dives go.
         """
         try:
+            usb = await asyncio.to_thread(usb_layout.usb_root)
             migration = get_migration_status()
             is_external = migration.get("state") == "done"
 
             host_stats = None
-            if is_external:
+            if usb is None and is_external:
                 host_stats = await self._get_host_storage_stats("/mnt")
 
-            if host_stats:
+            if usb is not None:
+                vfs = os.statvfs(str(usb))
+                total = vfs.f_frsize * vfs.f_blocks
+                available = vfs.f_frsize * vfs.f_bavail
+            elif host_stats:
                 total, available = host_stats
             else:
                 recorder_path = DATA_ROOT / "recorder"
@@ -207,7 +216,14 @@ class SystemService:
                 used_gb=used / (1024**3),
                 available_gb=available / (1024**3),
                 used_percent=(used / total) * 100,
-                storage_type="External USB" if is_external else "SD Card",
+                storage_type=(
+                    "Flash drive"
+                    if usb is not None
+                    else "External USB"
+                    if is_external
+                    else "SD Card"
+                ),
+                recording_target="usb" if usb is not None else "internal",
             )
             SystemService._last_storage = result
             return result

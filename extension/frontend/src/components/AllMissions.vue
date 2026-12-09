@@ -829,6 +829,17 @@ const handleDeleteMission = async () => {
               </div>
 
               <div
+                v-if="processingSession?.success && processingSession?.saved_to === 'internal'"
+                class="rounded-lg px-3 py-2 flex items-start gap-2 text-sm break-words"
+                style="background-color: rgba(255, 193, 7, 0.12); border: 1px solid rgba(255, 193, 7, 0.4); color: #FFC107"
+              >
+                <AlertTriangle class="w-4 h-4 flex-shrink-0 mt-0.5" />
+                No flash drive, so the dive was saved on the vehicle at
+                {{ processingSession?.output_dir }}. Insert a flash drive and process
+                it again to move it there.
+              </div>
+
+              <div
                 v-if="processingSession?.done && !processingSession?.success"
                 class="rounded-lg px-3 py-2 flex items-start gap-2 text-sm break-words"
                 style="background-color: rgba(221, 44, 29, 0.15); border: 1px solid rgba(221, 44, 29, 0.4); color: #FF4757"

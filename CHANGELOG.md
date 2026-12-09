@@ -2,6 +2,22 @@
 
 ## bh-0.6
 
+- Each processed dive now gets one folder named for its UTC start date and
+  dive name, such as `DORIS/2026-12-09_DorisHawaiiDock3/`. Videos, photos and
+  the telemetry CSV sit at its top level, without the `radcam_` prefix. All
+  logs go in a `System Logs` folder, split into autopilot, telemetry,
+  dive_record, camera, kernel and extension subfolders. Recordings wait in
+  `DORIS/Unprocessed/` until processing has verified copies of them.
+- Recording and processing work without a flash drive. The same tree is built
+  under `userdata/DORIS` on the vehicle, and processing again with a stick
+  moves it across. The recorder now checks that the stick's mount point is
+  actually mounted, so it no longer writes into a bare `/mnt/usb` folder on
+  the SD card. It also refuses to start, or stops cleanly, when the SD card
+  falls below 4 GB free. The home screen warns before deploying without a
+  flash drive.
+- RadCam Spy session logs are downloaded from the extension's
+  `/api/logs/<name>/download` route; the bare route only accepts DELETE.
+
 - Recovery remains armed until the AGT finishes its three-minute surface dwell
   and asserts `PWR_SHDN`. This keeps ArduPilot's MCAP and BIN logs open for the
   full dwell. BlueOS then commands and verifies disarm before quiescing the

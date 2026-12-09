@@ -236,9 +236,7 @@ async def test_archive_skipped_no_usb(tmp_path: Path, monkeypatch) -> None:
     )
 
     # Force USB unavailable
-    monkeypatch.setattr(
-        binlog.usb_storage, "get_recording_dir_if_available", lambda _sub: None
-    )
+    monkeypatch.setattr(binlog.usb_layout, "usb_root", lambda: None)
 
     result = await binlog.archive_dive_bin_logs(dive_file, logs_dir=logs)
     assert result["status"] == "skipped_no_usb"
@@ -262,11 +260,7 @@ async def test_archive_no_match(tmp_path: Path, monkeypatch) -> None:
         bin_log_start_num=999,  # no logs after this number exist
     )
     # USB returned but unused since no files match
-    monkeypatch.setattr(
-        binlog.usb_storage,
-        "get_recording_dir_if_available",
-        lambda _sub: str(tmp_path / "usb"),
-    )
+    monkeypatch.setattr(binlog.usb_layout, "usb_root", lambda: tmp_path / "usb")
 
     result = await binlog.archive_dive_bin_logs(dive_file, logs_dir=logs)
     assert result["status"] == "no_match"
@@ -297,15 +291,7 @@ async def test_archive_copies_to_usb_with_dive_name_slug(
         bin_log_start_num=199,
     )
 
-    def _usb(sub: str) -> str:
-        assert sub == "dives/reef_survey_1/autopilot"
-        return str(usb)
-
-    monkeypatch.setattr(
-        binlog.usb_storage,
-        "get_recording_dir_if_available",
-        _usb,
-    )
+    monkeypatch.setattr(binlog.usb_layout, "usb_root", lambda: usb)
     # Skip the quiescence wait inside copy
     async def _instant_quiescent(*_args, **_kwargs):
         return True
@@ -316,12 +302,13 @@ async def test_archive_copies_to_usb_with_dive_name_slug(
     written = sorted(Path(p).name for p in result["files"])
     assert written == ["reef_survey_1_00000200.BIN", "reef_survey_1_00000201.BIN"]
 
+    dest = usb / f"{now - timedelta(minutes=15):%Y-%m-%d}_Reef_Survey_#1" / "System Logs" / "autopilot"
     # Mtime preserved from source
     src_mtime = src1.stat().st_mtime
-    dst_mtime = (usb / "reef_survey_1_00000200.BIN").stat().st_mtime
+    dst_mtime = (dest / "reef_survey_1_00000200.BIN").stat().st_mtime
     assert abs(src_mtime - dst_mtime) < 2.0
     # Size preserved
-    assert (usb / "reef_survey_1_00000201.BIN").stat().st_size == src2.stat().st_size
+    assert (dest / "reef_survey_1_00000201.BIN").stat().st_size == src2.stat().st_size
 
     record = json.loads(dive_file.read_text())
     assert record["bin_log_status"] == "ok"
@@ -351,15 +338,7 @@ async def test_archive_uses_dive_id_when_name_blank(
         dive_id="dive_0066",
     )
 
-    def _usb(sub: str) -> str:
-        assert sub == "dives/dive_0066/autopilot"
-        return str(usb)
-
-    monkeypatch.setattr(
-        binlog.usb_storage,
-        "get_recording_dir_if_available",
-        _usb,
-    )
+    monkeypatch.setattr(binlog.usb_layout, "usb_root", lambda: usb)
 
     async def _instant_quiescent(*_args, **_kwargs):
         return True
@@ -367,4 +346,33 @@ async def test_archive_uses_dive_id_when_name_blank(
 
     result = await binlog.archive_dive_bin_logs(dive_file, logs_dir=logs)
     assert result["status"] == "ok"
-    assert (usb / "dive_0066_00000010.BIN").exists()
+    folder = f"{now - timedelta(minutes=2):%Y-%m-%d}_dive_0066"
+    assert (usb / folder / "System Logs" / "autopilot" / "dive_0066_00000010.BIN").exists()
+
+
+@pytest.mark.asyncio
+async def test_archive_writes_to_a_given_folder_without_usb(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Processing without a stick saves the logs on the vehicle instead."""
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    dives = tmp_path / "dives"
+    dives.mkdir()
+    now = datetime.now(tz=timezone.utc)
+    _make_bin(logs, 10, mtime=now)
+    _write_lastlog(logs, 10)
+    dive_file = _make_dive(
+        dives, start=now - timedelta(minutes=2), end=now, bin_log_start_num=9
+    )
+    monkeypatch.setattr(binlog.usb_layout, "usb_root", lambda: None)
+
+    async def _instant_quiescent(*_args, **_kwargs):
+        return True
+    monkeypatch.setattr(binlog, "wait_until_quiescent", _instant_quiescent)
+
+    dest = tmp_path / "internal" / "autopilot"
+    result = await binlog.archive_dive_bin_logs(dive_file, logs_dir=logs, dest_dir=dest)
+
+    assert result["status"] == "ok"
+    assert [p.name for p in dest.iterdir()] == [Path(result["files"][0]).name]

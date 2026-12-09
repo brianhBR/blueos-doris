@@ -80,7 +80,7 @@ async def _recorder_start_core(request):
     # recording and need not belong to a dive.
     if phase is not None:
         _link_recording_to_dive(result)
-    code = 200 if result.get("success") else 400
+    code = 200 if result.get("success") else result.pop("http_status", 400)
     return _json_response(result, code)
 
 

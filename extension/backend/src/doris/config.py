@@ -58,6 +58,8 @@ class Settings(BaseSettings):
     br4kcam_url: str = os.environ.get("DORIS_BR4KCAM_URL", "")
 
     # IP camera recorder (RTSP -> segmented MPEG-TS via gst-launch; URL is hardcoded in service)
+    # Recordings now go to ``DORIS/Unprocessed`` (see services.usb_layout);
+    # this older location is still searched so earlier dives can be processed.
     ipcam_recordings_subdir: str = "userdata/ipcam_recordings"
     ipcam_segment_seconds_default: int = 1800
 
@@ -73,6 +75,10 @@ class Settings(BaseSettings):
     usb_doris_folder: str = "DORIS"
     ipcam_usb_min_free_mb: float = 256.0
     usb_probe_interval_s: int = 30
+    # Without a flash drive, dives record to the SD card that also holds
+    # BlueOS.  Recording refuses to start, and stops, below this much free
+    # space so a long dive can never fill the system disk.
+    internal_min_free_mb: float = 4096.0
 
     class Config:
         env_prefix = "DORIS_"
