@@ -279,6 +279,16 @@ def create_app() -> Robyn:
     # resolves the on-disk path at request time, so files appearing on
     # the USB stick after boot are served correctly. Roots are created
     # if they don't exist so the registration never fails.
+    #
+    # ``show_files_listing`` has to stay on. Robyn 0.76's non-listing
+    # mode installs a guard that joins the raw request path — still
+    # percent-encoded — onto the directory and checks ``stat``. A space
+    # arrives as ``%20``, the stat misses, and the guard rejects the
+    # request before actix-files can decode it, so the download 302
+    # lands on "Not found". Listing mode skips that guard. actix-files
+    # percent-decodes the path itself and still refuses to leave the
+    # mount. The listing page is a side effect on a LAN that already
+    # serves these files without authentication.
     for streaming_route, streaming_dir in (
         ("/api/v1/media/raw/internal", str(DATA_ROOT)),
         ("/api/v1/media/raw/usb", str(settings.usb_mount_point.rstrip("/") or "/mnt/usb")),
@@ -294,7 +304,7 @@ def create_app() -> Robyn:
         app.serve_directory(
             route=streaming_route,
             directory_path=streaming_dir,
-            show_files_listing=False,
+            show_files_listing=True,
         )
 
     # Serve frontend static files if they exist
