@@ -29,8 +29,8 @@ import os
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import usb_storage
-from .binlog import slug_for_dive, wait_until_quiescent
+from . import usb_layout
+from .binlog import wait_until_quiescent
 
 logger = logging.getLogger(__name__)
 
@@ -82,8 +82,13 @@ def _write_text_atomic(dest: Path, text: str) -> None:
                 tmp.unlink()
 
 
-async def export_dive_csv_to_usb(dive_file: Path) -> dict:
+async def export_dive_csv_to_usb(dive_file: Path, dest_dir: Path | None = None) -> dict:
     """Parse this dive's ``.mcap`` and write its dive-data CSV to USB.
+
+    The CSV is a science output, so it sits at the top of the dive's folder.
+    ``dest_dir`` defaults to that folder on the USB stick; post-dive
+    processing passes the folder it is filling, which is on the vehicle when
+    no stick is mounted.
 
     Idempotent: re-running replaces ``csv_export_*`` on the dive record
     with the latest result.  Returns a JSON-friendly status dict.  Never
@@ -168,16 +173,16 @@ async def export_dive_csv_to_usb(dive_file: Path) -> dict:
         _write_record(dive_file, record)
         return {"status": "error", "error": f"build: {e}"}
 
-    slug = slug_for_dive(record, dive_file)
-    # Parsed telemetry sits next to the .mcap inside this dive's folder.
-    usb_dir = usb_storage.get_recording_dir_if_available(f"dives/{slug}/telemetry")
-    if usb_dir is None:
-        logger.warning("CSV export: USB unavailable; skipping write for %s", dive_id)
-        _set_export_status(record, status="skipped_no_usb")
-        _write_record(dive_file, record)
-        return {"status": "skipped_no_usb"}
+    if dest_dir is None:
+        usb_root = usb_layout.usb_root()
+        if usb_root is None:
+            logger.warning("CSV export: USB unavailable; skipping write for %s", dive_id)
+            _set_export_status(record, status="skipped_no_usb")
+            _write_record(dive_file, record)
+            return {"status": "skipped_no_usb"}
+        dest_dir = usb_root / usb_layout.bundle_dir_name(record, dive_file)
 
-    dest = Path(usb_dir) / dive_csv_filename(record, dive_file.stem)
+    dest = dest_dir / dive_csv_filename(record, dive_file.stem)
     try:
         await asyncio.to_thread(_write_text_atomic, dest, csv_text)
     except Exception as e:

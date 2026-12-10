@@ -100,20 +100,17 @@ def test_export_writes_csv_to_usb(tmp_path: Path, monkeypatch) -> None:
     _write_min_mcap(mcap)
     dive_file = _make_dive(tmp_path)
 
-    usb = tmp_path / "usb" / "dive_data"
+    usb = tmp_path / "usb" / "DORIS"
     usb.mkdir(parents=True)
     _patch_common(monkeypatch, tmp_path, mcap)
-    def _usb(sub: str) -> str:
-        assert sub == "dives/reef_survey/telemetry"
-        return str(usb)
-
-    monkeypatch.setattr(dce.usb_storage, "get_recording_dir_if_available", _usb)
+    monkeypatch.setattr(dce.usb_layout, "usb_root", lambda: usb)
 
     result = asyncio.run(dce.export_dive_csv_to_usb(dive_file))
 
     assert result["status"] == "ok"
-    # Named by dive start time (YYYYMMDDtHHMMSS) then dive name.
-    out = usb / "20260528t165058_reef_survey_dive_data.csv"
+    # A science output, so it sits at the top of the dated dive folder,
+    # named by dive start time (YYYYMMDDtHHMMSS) then dive name.
+    out = usb / "2026-05-28_Reef_Survey" / "20260528t165058_reef_survey_dive_data.csv"
     assert out.is_file()
     assert result["file"] == str(out)
     assert result["rows"] == 2
@@ -140,9 +137,7 @@ def test_export_skips_when_no_usb(tmp_path: Path, monkeypatch) -> None:
     dive_file = _make_dive(tmp_path)
 
     _patch_common(monkeypatch, tmp_path, mcap)
-    monkeypatch.setattr(
-        dce.usb_storage, "get_recording_dir_if_available", lambda sub: None
-    )
+    monkeypatch.setattr(dce.usb_layout, "usb_root", lambda: None)
 
     result = asyncio.run(dce.export_dive_csv_to_usb(dive_file))
 
@@ -155,20 +150,15 @@ def test_export_skips_when_no_usb(tmp_path: Path, monkeypatch) -> None:
 
 def test_export_without_mcap_still_writes_header(tmp_path: Path, monkeypatch) -> None:
     dive_file = _make_dive(tmp_path)
-    usb = tmp_path / "usb" / "dive_data"
-    usb.mkdir(parents=True)
+    dest = tmp_path / "vehicle" / "2026-05-28_Reef_Survey"
     _patch_common(monkeypatch, tmp_path, None)
-    def _usb(sub: str) -> str:
-        assert sub == "dives/reef_survey/telemetry"
-        return str(usb)
+    monkeypatch.setattr(dce.usb_layout, "usb_root", lambda: None)
 
-    monkeypatch.setattr(dce.usb_storage, "get_recording_dir_if_available", _usb)
-
-    result = asyncio.run(dce.export_dive_csv_to_usb(dive_file))
+    result = asyncio.run(dce.export_dive_csv_to_usb(dive_file, dest_dir=dest))
 
     assert result["status"] == "ok"
     assert result["rows"] == 0
-    out = usb / "20260528t165058_reef_survey_dive_data.csv"
+    out = dest / "20260528t165058_reef_survey_dive_data.csv"
     assert out.is_file()
     assert "# DIVE DATA" in out.read_text(encoding="utf-8")
 

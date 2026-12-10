@@ -7,14 +7,17 @@ parsing -- happens here instead, when an operator presses "Process Dive" on the
 Previous Dives page with the vehicle on deck and mains power available.
 
 The job is a sequence of steps with individually reported status so the UI can
-show which one is running and which ones were skipped.  Steps that need a USB
-stick report ``skipped`` rather than failing, because processing without one is
-still useful: the videos are built and the dive record is enriched either way.
+show which one is running and which ones were skipped.
+
+Output goes to the dive's dated folder (see :mod:`usb_layout`) on the USB stick
+when one is mounted and on the vehicle otherwise, so processing without a stick
+produces the same complete dive folder.  Processing again once a stick is in
+moves that folder onto it.
 
 Nothing irreversible happens before it has been verified.  The ``.ts`` source
-segments survive until the MP4s built from them have been probed, and every USB
-copy is size-checked before the job reports success and declares the stick safe
-to remove.
+segments survive until the MP4s built from them have been probed, and every copy
+is size-checked before a source is removed, the job reports success, or the
+stick is declared safe to remove.
 """
 
 import asyncio
@@ -31,7 +34,7 @@ from pathlib import Path
 import httpx
 
 from ..config import blueos_services, settings
-from . import binlog, dive_csv_export, usb_storage
+from . import binlog, dive_csv_export, usb_layout
 from .dive_records import (
     find_unstamped_dive_for_recording,
     set_mission_terminal_status,
@@ -41,24 +44,16 @@ from .dive_records import (
 
 logger = logging.getLogger(__name__)
 
-# Per-dive mission bundle on the stick: ``DORIS/dives/<slug>/``.
-# Autopilot BIN logs and the telemetry CSV are written into that same
-# folder.  Vehicle diagnostics (doris.log, dmesg) go to ``DORIS/system/``.
-USB_SUBDIR = "dives"
+_VEHICLE_LOG_RE = re.compile(r"^(?:doris|power|dmesg)\.log", re.IGNORECASE)
 
-_VEHICLE_LOG_RE = re.compile(r"^(?:doris|dmesg)\.log", re.IGNORECASE)
+# Files a desktop OS leaves behind when the stick is browsed (macOS AppleDouble
+# ``._*`` sidecars, Finder and Explorer caches).  Never mission data.
+_OS_JUNK_RE = re.compile(r"^(?:\._.*|\.DS_Store|Thumbs\.db|desktop\.ini)$", re.IGNORECASE)
 
 
 def _is_vehicle_log(path: Path) -> bool:
-    """True for doris/dmesg diagnostics, which are not a dive's mission data."""
+    """True for doris/power/dmesg diagnostics, which are not a dive's mission data."""
     return _VEHICLE_LOG_RE.match(path.name) is not None
-
-
-def _vehicle_log_dir(usb_dir: Path, slug: str) -> Path:
-    """``DORIS/system/logs/<slug>/`` beside the per-dive mission bundle."""
-    if usb_dir.parent.name == "dives":
-        return usb_dir.parent.parent / "system" / "logs" / slug
-    return usb_dir.parent / "system" / "logs" / slug
 
 
 def _same_size(src: Path, dest: Path) -> bool:
@@ -68,73 +63,110 @@ def _same_size(src: Path, dest: Path) -> bool:
         return False
 
 
-def _bundle_has_file(usb_dir: Path, src: Path) -> bool:
-    """True when the dive bundle already holds a same-sized copy of ``src``."""
-    direct = (
-        usb_dir / src.name,
-        usb_dir / "video" / src.name,
-        usb_dir / "photos" / src.name,
-        usb_dir / "camera" / src.name,
-        usb_dir / "telemetry" / src.name,
-    )
-    if any(_same_size(src, dest) for dest in direct):
+def _bundle_has_file(bundle_dir: Path, src: Path) -> bool:
+    """True when the dive folder already holds a same-sized copy of ``src``."""
+    names = {src.name, usb_layout.science_name(src.name)}
+    if any(_same_size(src, bundle_dir / name) for name in names):
         return True
     try:
-        return any(_same_size(src, dest) for dest in usb_dir.rglob(src.name))
+        return any(
+            _same_size(src, dest) for name in names for dest in bundle_dir.rglob(name)
+        )
     except OSError:
         return False
 
 
-def _release_copied_working_dir(ctx: dict) -> str | None:
-    """Remove the USB recording workspace once its files live in the dive bundle.
+def _is_within(path: Path, base: Path) -> bool:
+    try:
+        path.relative_to(base.resolve())
+    except (OSError, ValueError):
+        return False
+    return True
 
-    Recording writes ``userdata/ipcam_recordings/dive_<stamp>/`` and processing
-    copies the mission files into ``dives/<slug>/``.  On the same stick that
-    leaves two copies.  Internal recordings are left in place.  The workspace
-    is removed only when every mission file has a same-sized copy in the dive
-    bundle and every vehicle log has a same-sized copy under ``system/logs``.
+
+def _prune_empty_workspace(parent: Path) -> None:
+    """Remove ``Unprocessed/`` (or the old ``userdata/ipcam_recordings/``) once empty.
+
+    ``rmdir`` refuses a folder that still holds another dive, so this never
+    removes anything but empty directories.  The old location's ``userdata``
+    parent is only pruned inside a ``DORIS`` folder: on the vehicle that name
+    is the BlueOS data mount.
+    """
+    folders = [parent]
+    if parent.parent.name == "userdata" and parent.parent.parent.name == usb_layout.doris_folder():
+        folders.append(parent.parent)
+    for folder in folders:
+        try:
+            folder.rmdir()
+        except OSError:
+            return
+
+
+def _release_copied_working_dir(ctx: dict) -> str | None:
+    """Remove the recording workspace once its files live in the dive folder.
+
+    Recording writes ``DORIS/Unprocessed/dive_<stamp>/`` and processing moves
+    or copies the mission files into the dated dive folder.  The workspace is
+    removed only when every mission file has a same-sized copy there and every
+    vehicle log has a copy under ``System Logs``.  That holds for a workspace on
+    the vehicle copied to a stick too: the copies were verified, and keeping
+    the originals would slowly fill the SD card.
     """
     dive_dir = ctx.get("dive_dir")
-    usb_dir = ctx.get("usb_dir")
-    slug = ctx.get("slug") or ""
-    if not isinstance(dive_dir, Path) or not isinstance(usb_dir, Path):
+    bundle_dir = ctx.get("bundle_dir")
+    if not isinstance(dive_dir, Path) or not isinstance(bundle_dir, Path):
         return None
-    if not dive_dir.is_dir() or usb_dir.parent.name != "dives":
+    if not dive_dir.is_dir():
         return None
-    doris_root = usb_dir.parent.parent
     resolved = dive_dir.resolve()
-    # Already inside the mission bundle, or not on this stick at all.
-    try:
-        resolved.relative_to(usb_dir.resolve())
+    # Only ever a recording workspace, never the dive folder or anything else.
+    if _is_within(resolved, bundle_dir):
         return None
-    except ValueError:
-        pass
-    try:
-        resolved.relative_to(doris_root.resolve())
-    except ValueError:
+    if not any(_is_within(resolved, base) for base in usb_layout.recording_bases()):
         return None
 
-    system_dir = _vehicle_log_dir(usb_dir, slug)
+    system_logs = bundle_dir / usb_layout.SYSTEM_LOGS
     try:
         files = [p for p in dive_dir.rglob("*") if p.is_file()]
     except OSError:
         return None
     for src in files:
+        if _OS_JUNK_RE.match(src.name):
+            continue
+        # The workspace copy is finalize's snapshot of logs that kept growing,
+        # so it never matches the later copy in System Logs by size.
         if _is_vehicle_log(src):
-            if not _same_size(src, system_dir / src.name):
+            kind = usb_layout.vehicle_log_subdir(src.name)
+            if not (system_logs / kind / src.name).is_file():
                 return None
             continue
-        if not _bundle_has_file(usb_dir, src):
+        if not _bundle_has_file(bundle_dir, src):
             return None
     try:
         shutil.rmtree(dive_dir)
     except OSError as e:
         logger.warning("Could not remove recording workspace %s: %s", dive_dir, e)
         return None
+    _prune_empty_workspace(dive_dir.parent)
     return dive_dir.name
 
+
+def _release_transferred_bundle(ctx: dict) -> str | None:
+    """Remove the vehicle's copy of a dive folder that was moved to the stick."""
+    src = ctx.get("transfer_source")
+    if not isinstance(src, Path) or not src.is_dir():
+        return None
+    try:
+        shutil.rmtree(src)
+    except OSError as e:
+        logger.warning("Could not remove %s from the vehicle: %s", src, e)
+        return None
+    return src.name
+
+
 # Refuse to start if the stick cannot hold the dive plus this much headroom,
-# so we fail in the preflight step instead of halfway through a copy.
+# so we fail in the preflight step instead of halfway through a copy.  On the
+# vehicle the headroom is the system reserve instead.
 _USB_HEADROOM_MB = 128.0
 
 # A RadCam Spy session counts as belonging to this dive if it overlaps the dive
@@ -150,18 +182,19 @@ _RADCAM_LOG_RE = re.compile(
 )
 
 _STEP_LABELS: tuple[tuple[str, str], ...] = (
-    ("preflight", "Check dive and USB capacity"),
+    ("preflight", "Check dive and storage space"),
+    ("transfer", "Move dive saved on the vehicle to USB"),
     ("video", "Build videos from segments"),
     ("verify_video", "Verify videos and release segments"),
-    ("logs", "Collect extension logs"),
+    ("logs", "Collect vehicle logs"),
     ("radcam", "Collect RadCam Spy logs"),
-    ("binlogs", "Copy autopilot logs to USB"),
-    ("mcap", "Copy telemetry log to USB"),
-    ("csv", "Export telemetry CSV to USB"),
-    ("media", "Copy videos and photos to USB"),
-    ("record", "Copy dive record to USB"),
-    ("verify_usb", "Verify USB copies"),
-    ("flush", "Flush USB"),
+    ("binlogs", "Save autopilot logs"),
+    ("mcap", "Save telemetry log"),
+    ("csv", "Export telemetry CSV"),
+    ("media", "Save videos and photos"),
+    ("record", "Save dive record"),
+    ("verify_usb", "Verify saved files"),
+    ("flush", "Flush to disk"),
 )
 
 
@@ -192,6 +225,10 @@ class ProcessingSession:
     # True only once every USB write has been verified and flushed, which is
     # the operator's cue that pulling the stick will not lose data.
     safe_to_remove_usb: bool = False
+    # Where the dive folder was written: "usb", "internal", or None before
+    # preflight has decided.
+    saved_to: str | None = None
+    output_dir: str | None = None
 
     def step(self, key: str) -> ProcessingStep:
         for s in self.steps:
@@ -210,6 +247,8 @@ class ProcessingSession:
             "success": self.success,
             "error": self.error,
             "safe_to_remove_usb": self.safe_to_remove_usb,
+            "saved_to": self.saved_to,
+            "output_dir": self.output_dir,
         }
 
 
@@ -242,6 +281,55 @@ def _data_root() -> Path:
 def _write_record_atomic(dive_file: Path, record: dict) -> None:
     """Persist a dive record without leaving a truncated file behind."""
     write_json_atomic(dive_file, record)
+
+
+def _persist_progress(dive_file: Path, session: "ProcessingSession") -> None:
+    """Save step progress so a run killed mid-way shows where it stopped.
+
+    Re-reads the record rather than writing the job's copy, because some steps
+    write fields of their own to the record on disk.
+    """
+    try:
+        record = json.loads(dive_file.read_text())
+        record["processing_steps"] = [asdict(s) for s in session.steps]
+        write_json_atomic(dive_file, record)
+    except Exception as e:
+        logger.warning("Could not save processing progress for %s: %s", dive_file.name, e)
+
+
+_INTERRUPTED_ERROR = "Interrupted: DORIS restarted during processing; run it again"
+
+
+def recover_interrupted_runs(dives_dir: Path) -> list[str]:
+    """Mark records left ``running`` by a previous process as ``failed``.
+
+    Only one job runs at a time and none survive a restart, so any record still
+    ``running`` at startup was cut off, and would otherwise show as processing
+    forever with no way to retry it.  Call this before any job can start.
+    """
+    recovered: list[str] = []
+    if not dives_dir.is_dir():
+        return recovered
+    for dive_file in sorted(dives_dir.glob("dive_*.json")):
+        try:
+            record = json.loads(dive_file.read_text())
+        except Exception:
+            continue
+        if record.get("processing_state") != "running":
+            continue
+        record["processing_state"] = "failed"
+        record["processing_error"] = _INTERRUPTED_ERROR
+        for step in record.get("processing_steps") or []:
+            if step.get("status") == "running":
+                step["status"] = "failed"
+                step["detail"] = "interrupted"
+        try:
+            write_json_atomic(dive_file, record)
+        except Exception as e:
+            logger.warning("Could not recover %s: %s", dive_file.name, e)
+            continue
+        recovered.append(dive_file.stem)
+    return recovered
 
 
 async def quiesce_dive(
@@ -387,6 +475,57 @@ def _copy_verified(src: Path, dest: Path) -> int:
     return written
 
 
+def _same_filesystem(a: Path, b: Path) -> bool:
+    try:
+        return a.stat().st_dev == b.stat().st_dev
+    except OSError:
+        return False
+
+
+def _existing_ancestor(path: Path) -> Path:
+    while not path.exists() and path != path.parent:
+        path = path.parent
+    return path
+
+
+def _require_room(path: Path, needed_mb: float, what: str) -> None:
+    """Fail preflight if ``path``'s filesystem cannot take ``needed_mb`` more.
+
+    On the vehicle's own disk the headroom is the system reserve, so
+    processing can never fill the SD card BlueOS runs from.
+    """
+    if needed_mb <= 0:
+        return
+    existing = _existing_ancestor(path)
+    try:
+        st = os.statvfs(existing)
+    except (OSError, AttributeError):
+        return
+    free_mb = (st.f_bavail * st.f_frsize) / (1024 * 1024)
+    on_vehicle = _same_filesystem(existing, _existing_ancestor(_data_root()))
+    headroom = float(settings.internal_min_free_mb) if on_vehicle else _USB_HEADROOM_MB
+    if needed_mb + headroom > free_mb:
+        where = "The vehicle" if on_vehicle else "USB"
+        raise RuntimeError(
+            f"{where} has {free_mb:.0f} MB free but {what} needs about "
+            f"{needed_mb:.0f} MB plus {headroom:.0f} MB headroom"
+        )
+
+
+def _transfer(src: Path, dest: Path, move: bool) -> int:
+    """Move ``src`` to ``dest`` with a rename, or copy it. Returns its size.
+
+    A rename only happens within one filesystem, where it is atomic, so the
+    file is never in two places or half in one.
+    """
+    if not move:
+        return _copy_verified(src, dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    size = src.stat().st_size
+    os.replace(src, dest)
+    return size
+
+
 def _note_copy(ctx: dict, dest: Path, expected: int | None = None) -> None:
     """Register a file for the USB verification step.
 
@@ -420,7 +559,8 @@ def _dir_bytes(root: Path, patterns: tuple[str, ...]) -> int:
     for pattern in patterns:
         for path in root.rglob(pattern):
             try:
-                total += path.stat().st_size
+                if path.is_file():
+                    total += path.stat().st_size
             except OSError:
                 continue
     return total
@@ -429,33 +569,19 @@ def _dir_bytes(root: Path, patterns: tuple[str, ...]) -> int:
 def _resolve_dive_dir(stamp: str | None) -> Path | None:
     """Locate this dive's ``dive_<stamp>/`` folder across all recording roots.
 
-    The recorder writes each dive into ``<root>/dive_<stamp>/`` where ``<root>``
-    is USB-preferred (see ``ip_camera_recorder._output_dir`` and
-    ``dive_finalize._recordings_dir``): a mounted, roomy USB stick wins,
-    otherwise it falls back to internal ``DORIS_DATA_ROOT``.  Preflight must use
-    the *same* resolution or it looks internally for a folder that lives on the
-    stick and wrongly reports "no dive recording folder" (skipping the log,
-    RadCam, and media steps) even though the video step -- which resolves the
-    USB-preferred way -- built fine.
-
-    Both roots are checked, not just the preferred one, so a stick swapped or
-    pulled between recording and processing still resolves as long as the
-    segments survive somewhere.  Whichever candidate actually holds content wins
-    over a bare, freshly-created directory.
+    The recorder writes each dive into ``DORIS/Unprocessed/dive_<stamp>/`` on
+    the stick when one is mounted and on the vehicle otherwise (see
+    ``usb_layout.recording_root``).  Every root is checked, plus the
+    ``userdata/ipcam_recordings`` folders older builds used, so a stick
+    inserted or pulled between recording and processing still resolves as long
+    as the segments survive somewhere.  Whichever candidate actually holds
+    content wins over a bare, freshly-created directory.
     """
     if not stamp:
         return None
 
-    sub = settings.ipcam_recordings_subdir.strip("/").strip()
-    candidates: list[Path] = []
-
-    usb_base = usb_storage.get_recording_dir_if_available(sub)
-    if usb_base is not None:
-        candidates.append(Path(usb_base))
-    candidates.append(_data_root() / sub)
-
     fallback: Path | None = None
-    for base in candidates:
+    for base in usb_layout.recording_bases():
         cand = base / f"dive_{stamp}"
         if not cand.is_dir():
             continue
@@ -469,23 +595,42 @@ def _resolve_dive_dir(stamp: str | None) -> Path | None:
 _RECORDING_DIR_RE = re.compile(r"^dive_(\d{8}_\d{6})$")
 
 
-def _infer_dive_stamp(record: dict) -> str | None:
-    """Recover a missing stamp from a recording folder inside the dive window."""
-    started = _parse_iso(record.get("started_at"))
-    ended = _parse_iso(record.get("ended_at"))
-    if started is None or ended is None:
+def _next_dive_start(dive_file: Path) -> datetime | None:
+    """Start time of the earliest dive record numbered after ``dive_file``."""
+    match = re.match(r"^dive_(\d{4})$", dive_file.stem)
+    if match is None:
         return None
+    num = int(match.group(1))
+    starts: list[datetime] = []
+    for other in dive_file.parent.glob("dive_*.json"):
+        other_match = re.match(r"^dive_(\d{4})$", other.stem)
+        if other_match is None or int(other_match.group(1)) <= num:
+            continue
+        try:
+            started = _parse_iso(json.loads(other.read_text()).get("started_at"))
+        except (OSError, ValueError):
+            continue
+        if started is not None:
+            starts.append(started)
+    return min(starts) if starts else None
 
-    sub = settings.ipcam_recordings_subdir.strip("/").strip()
-    bases: list[Path] = []
-    usb_base = usb_storage.get_recording_dir_if_available(sub)
-    if usb_base is not None:
-        bases.append(Path(usb_base))
-    bases.append(_data_root() / sub)
+
+def _infer_dive_stamp(record: dict, until: datetime | None = None) -> str | None:
+    """Recover a missing stamp from the first recording made during the dive.
+
+    The search runs from the dive's start to ``until`` (the next dive's start,
+    or now), not to ``ended_at``: a record can be closed before the vehicle
+    actually dives, e.g. after a transport power cycle, and its footage then
+    starts hours after the recorded end.
+    """
+    started = _parse_iso(record.get("started_at"))
+    if started is None:
+        return None
+    ended = until or datetime.now(tz=timezone.utc)
 
     matches: list[tuple[datetime, str]] = []
     seen: set[str] = set()
-    for base in bases:
+    for base in usb_layout.recording_bases():
         if not base.is_dir():
             continue
         for candidate in base.iterdir():
@@ -582,6 +727,7 @@ class DiveProcessingService:
         ctx: dict = {"record": record, "dive_file": dive_file, "copied": []}
         handlers = {
             "preflight": self._step_preflight,
+            "transfer": self._step_transfer,
             "video": self._step_video,
             "verify_video": self._step_verify_video,
             "logs": self._step_logs,
@@ -602,10 +748,12 @@ class DiveProcessingService:
                 step.detail = "earlier step failed"
                 continue
             step.status = "running"
+            _persist_progress(dive_file, session)
             try:
                 detail = await handlers[step.key](session, ctx)
                 step.status = "done"
                 step.detail = detail or ""
+                self._log(session, f"{step.label}: done ({step.detail})")
             except StepSkipped as skip:
                 step.status = "skipped"
                 step.detail = str(skip)
@@ -623,11 +771,16 @@ class DiveProcessingService:
         session.finished_at = _now()
         # Only claim the stick is safe to pull if the flush actually ran.
         session.safe_to_remove_usb = (
-            session.success and session.step("flush").status == "done"
+            session.success
+            and bool(ctx.get("on_usb"))
+            and session.step("flush").status == "done"
         )
 
         record = ctx["record"]
         record["processing_state"] = "complete" if session.success else "failed"
+        if session.output_dir:
+            record["output_dir"] = session.output_dir
+            record["saved_to"] = session.saved_to
         record["processing_finished_at"] = session.finished_at
         record["processing_steps"] = [asdict(s) for s in session.steps]
         if session.error:
@@ -654,7 +807,7 @@ class DiveProcessingService:
         stamp = (
             record.get("dive_stamp")
             or _recorder_base_stamp()
-            or _infer_dive_stamp(record)
+            or _infer_dive_stamp(record, _next_dive_start(ctx["dive_file"]))
         )
         if stamp and not record.get("dive_stamp"):
             record["dive_stamp"] = stamp
@@ -665,37 +818,66 @@ class DiveProcessingService:
         ctx["stamp"] = stamp
         ctx["bottom_mode"] = record.get("bottom_mode")
 
-        ctx["dive_dir"] = _resolve_dive_dir(stamp)
+        dive_dir = _resolve_dive_dir(stamp)
+        ctx["dive_dir"] = dive_dir
 
-        needed_mb = 0.0
-        if ctx["dive_dir"] is not None:
-            needed_mb = _dir_bytes(
-                ctx["dive_dir"], ("*.ts", "*.mp4", "*.jpg")
-            ) / (1024 * 1024)
+        folder = usb_layout.bundle_dir_name(record, ctx["dive_file"])
+        root, on_usb = usb_layout.active_root()
+        bundle_dir = root / folder
+        ctx["bundle_dir"] = bundle_dir
+        ctx["on_usb"] = on_usb
+        ctx["slug"] = binlog.slug_for_dive(record, ctx["dive_file"])
+        session.saved_to = "usb" if on_usb else "internal"
+        session.output_dir = str(bundle_dir)
 
-        slug = binlog.slug_for_dive(record, ctx["dive_file"])
-        ctx["slug"] = slug
-        usb_dir = usb_storage.get_recording_dir_if_available(f"{USB_SUBDIR}/{slug}")
-        ctx["usb_dir"] = Path(usb_dir) if usb_dir else None
-
-        if ctx["usb_dir"] is None:
-            self._log(
-                session,
-                "No USB stick mounted; USB steps will be skipped but videos "
-                "and the dive record will still be processed",
-            )
-            return "no USB stick; local steps only"
-
-        free_mb = usb_storage.get_free_mb()
-        if free_mb is not None and needed_mb + _USB_HEADROOM_MB > free_mb:
-            raise RuntimeError(
-                f"USB has {free_mb:.0f} MB free but this dive needs about "
-                f"{needed_mb:.0f} MB plus {_USB_HEADROOM_MB:.0f} MB headroom"
-            )
-        return (
-            f"USB ready at {ctx['usb_dir']}"
-            + (f", {free_mb:.0f} MB free" if free_mb is not None else "")
+        saved_on_vehicle = usb_layout.internal_root() / folder
+        ctx["transfer_source"] = (
+            saved_on_vehicle if on_usb and saved_on_vehicle.is_dir() else None
         )
+
+        # The MP4s are built beside the segments, which are kept until the
+        # MP4s verify, so the workspace needs about the segments' size again.
+        # Anything that is copied rather than moved needs its full size on
+        # the destination.
+        mb = 1024 * 1024
+        if dive_dir is not None:
+            _require_room(dive_dir, _dir_bytes(dive_dir, ("*.ts",)) / mb, "building the videos")
+            if not _same_filesystem(dive_dir, _existing_ancestor(bundle_dir)):
+                media_mb = _dir_bytes(dive_dir, ("*.ts", "*.mp4", "*.jpg")) / mb
+                _require_room(bundle_dir, media_mb, "this dive")
+        if ctx["transfer_source"] is not None:
+            _require_room(
+                bundle_dir, _dir_bytes(ctx["transfer_source"], ("*",)) / mb,
+                "the dive saved on the vehicle",
+            )
+
+        if on_usb:
+            return f"saving to USB at {bundle_dir}"
+        self._log(session, "No USB stick mounted; saving the dive on the vehicle")
+        return f"no USB stick; saving on the vehicle at {bundle_dir}"
+
+    async def _step_transfer(self, session: ProcessingSession, ctx: dict) -> str:
+        src: Path | None = ctx.get("transfer_source")
+        if src is None:
+            if not ctx.get("on_usb"):
+                raise StepSkipped("no USB stick")
+            raise StepSkipped("nothing saved on the vehicle for this dive")
+        dest: Path = ctx["bundle_dir"]
+
+        def _copy() -> int:
+            count = 0
+            for path in sorted(src.rglob("*")):
+                if not path.is_file() or _OS_JUNK_RE.match(path.name):
+                    continue
+                target = dest / path.relative_to(src)
+                _note_copy(ctx, target, _copy_verified(path, target))
+                count += 1
+            return count
+
+        count = await asyncio.to_thread(_copy)
+        # Removed only after the verify step has checked every copy.
+        ctx["release_transfer_source"] = True
+        return f"{count} file(s) copied from the vehicle"
 
     async def _step_video(self, session: ProcessingSession, ctx: dict) -> str:
         from .dive_finalize import finalize_dive
@@ -704,10 +886,12 @@ class DiveProcessingService:
             raise StepSkipped("no dive stamp")
 
         self._log(session, "Building per-phase MP4s (this can take a while)")
+        dive_dir: Path | None = ctx.get("dive_dir")
         manifest = await finalize_dive(
             stamp=ctx["stamp"],
             bottom_mode=ctx.get("bottom_mode"),
             delete_sources=False,
+            rec_root=dive_dir.parent if dive_dir is not None else None,
         )
         ctx["manifest"] = manifest
         if manifest.get("reason") in ("no_stamp", "no_recordings_dir"):
@@ -753,24 +937,14 @@ class DiveProcessingService:
     async def _step_logs(self, session: ProcessingSession, ctx: dict) -> str:
         from .dive_finalize import _copy_diagnostic_logs
 
-        usb_dir: Path | None = ctx.get("usb_dir")
-        slug = ctx.get("slug") or "dive"
-        if usb_dir is not None:
-            dest = _vehicle_log_dir(usb_dir, slug)
-        else:
-            dive_dir: Path | None = ctx.get("dive_dir")
-            if dive_dir is None:
-                raise StepSkipped("no dive recording folder")
-            dest = dive_dir / "logs"
-        result = await asyncio.to_thread(_copy_diagnostic_logs, dest, dest)
+        dest = ctx["bundle_dir"] / usb_layout.SYSTEM_LOGS
+        result = await asyncio.to_thread(
+            lambda: _copy_diagnostic_logs(dest, dest, by_kind=True)
+        )
         copied = result.get("copied", [])
         return f"{len(copied)} vehicle log file(s) in {dest}"
 
     async def _step_radcam(self, session: ProcessingSession, ctx: dict) -> str:
-        dive_dir: Path | None = ctx.get("dive_dir")
-        if dive_dir is None:
-            raise StepSkipped("no dive recording folder")
-
         record = ctx["record"]
         start = _parse_iso(record.get("started_at"))
         end = _parse_iso(record.get("ended_at")) or datetime.now(tz=timezone.utc)
@@ -779,7 +953,7 @@ class DiveProcessingService:
         start -= _RADCAM_WINDOW_PAD
         end += _RADCAM_WINDOW_PAD
 
-        dest = dive_dir / "logs" / "radcam_spy"
+        dest = ctx["bundle_dir"] / usb_layout.SYSTEM_LOGS / usb_layout.CAMERA / "radcam_spy"
         names = await self._collect_radcam_from_mount(start, end, dest)
         source = "mount"
         if names is None:
@@ -791,6 +965,8 @@ class DiveProcessingService:
             )
         if not names:
             raise StepSkipped("no RadCam Spy sessions overlap this dive")
+        for name in names:
+            _note_copy(ctx, dest / name)
         return f"{len(names)} session log(s) via {source}"
 
     async def _collect_radcam_from_mount(
@@ -861,7 +1037,7 @@ class DiveProcessingService:
                     hi = session_end or session_start
                     if lo > end or hi < start:
                         continue
-                    body = await client.get(f"{base}/api/logs/{name}")
+                    body = await client.get(f"{base}/api/logs/{name}/download")
                     body.raise_for_status()
                     if not body.content:
                         continue
@@ -875,12 +1051,9 @@ class DiveProcessingService:
             return None
 
     async def _step_binlogs(self, session: ProcessingSession, ctx: dict) -> str:
-        if ctx.get("usb_dir") is None:
-            raise StepSkipped("no USB stick")
-        result = await binlog.archive_dive_bin_logs(ctx["dive_file"])
+        dest = ctx["bundle_dir"] / usb_layout.SYSTEM_LOGS / usb_layout.AUTOPILOT
+        result = await binlog.archive_dive_bin_logs(ctx["dive_file"], dest_dir=dest)
         status = result.get("status")
-        if status == "skipped_no_usb":
-            raise StepSkipped("no USB stick")
         if status == "no_match":
             raise StepSkipped("no autopilot logs matched this dive")
         if status == "error":
@@ -894,10 +1067,6 @@ class DiveProcessingService:
         from .binlog import wait_until_quiescent
         from .mcap_telemetry import map_dive_stem_to_largest_mcap
         from .storage import _load_dive_windows
-
-        usb_dir: Path | None = ctx.get("usb_dir")
-        if usb_dir is None:
-            raise StepSkipped("no USB stick")
 
         data_root = _data_root()
         windows = _load_dive_windows(data_root)
@@ -913,17 +1082,19 @@ class DiveProcessingService:
         except Exception as e:
             logger.info("MCAP quiescence wait failed for %s: %s", mcap_path, e)
 
-        dest = usb_dir / "telemetry" / mcap_path.name
+        dest = (
+            ctx["bundle_dir"] / usb_layout.SYSTEM_LOGS / usb_layout.TELEMETRY / mcap_path.name
+        )
         written = await asyncio.to_thread(_copy_verified, mcap_path, dest)
         _note_copy(ctx, dest, written)
         ctx["record"]["mcap_usb_file"] = str(dest)
         return f"{mcap_path.name} ({written / (1024 * 1024):.1f} MB)"
 
     async def _step_csv(self, session: ProcessingSession, ctx: dict) -> str:
-        result = await dive_csv_export.export_dive_csv_to_usb(ctx["dive_file"])
+        result = await dive_csv_export.export_dive_csv_to_usb(
+            ctx["dive_file"], dest_dir=ctx["bundle_dir"]
+        )
         status = result.get("status")
-        if status == "skipped_no_usb":
-            raise StepSkipped("no USB stick")
         if status == "error":
             raise RuntimeError(result.get("error", "export failed"))
         # The export enriches the dive record on disk (measured max depth, end
@@ -938,36 +1109,45 @@ class DiveProcessingService:
         return f"{result.get('rows', 0)} row(s) exported"
 
     async def _step_media(self, session: ProcessingSession, ctx: dict) -> str:
-        usb_dir: Path | None = ctx.get("usb_dir")
+        bundle_dir: Path = ctx["bundle_dir"]
         dive_dir: Path | None = ctx.get("dive_dir")
-        if usb_dir is None:
-            raise StepSkipped("no USB stick")
         if dive_dir is None:
             raise StepSkipped("no dive recording folder")
+        camera_dir = bundle_dir / usb_layout.SYSTEM_LOGS / usb_layout.CAMERA
 
         def _copy_media() -> tuple[int, int]:
+            # A workspace on the same disk as the dive folder is moved rather
+            # than copied, so each video lives in one place.  Copies from the
+            # vehicle to a stick are removed once the verify step has checked
+            # them.
+            bundle_dir.mkdir(parents=True, exist_ok=True)
+            move = _same_filesystem(dive_dir, bundle_dir)
+
+            def _place(src: Path, dest: Path) -> None:
+                _note_copy(ctx, dest, _transfer(src, dest, move))
+
+            # Science outputs sit at the top of the dive folder.
             videos = 0
             photos = 0
             for src in sorted(dive_dir.glob("*.mp4")):
-                written = _copy_verified(src, usb_dir / "video" / src.name)
-                _note_copy(ctx, usb_dir / "video" / src.name, written)
+                if _OS_JUNK_RE.match(src.name):
+                    continue
+                _place(src, bundle_dir / usb_layout.science_name(src.name))
                 videos += 1
             for src in sorted(dive_dir.rglob("*.jpg")):
-                written = _copy_verified(src, usb_dir / "photos" / src.name)
-                _note_copy(ctx, usb_dir / "photos" / src.name, written)
+                if _OS_JUNK_RE.match(src.name):
+                    continue
+                _place(src, bundle_dir / usb_layout.science_name(src.name))
                 photos += 1
             stream = dive_dir / "stream_log.jsonl"
             if stream.is_file():
-                written = _copy_verified(stream, usb_dir / "camera" / stream.name)
-                _note_copy(ctx, usb_dir / "camera" / stream.name, written)
+                _place(stream, camera_dir / stream.name)
             logs_dir = dive_dir / "logs"
             if logs_dir.is_dir():
                 for src in sorted(logs_dir.rglob("*")):
                     if not src.is_file() or _is_vehicle_log(src):
                         continue
-                    rel = src.relative_to(logs_dir)
-                    written = _copy_verified(src, usb_dir / "camera" / rel)
-                    _note_copy(ctx, usb_dir / "camera" / rel, written)
+                    _place(src, camera_dir / src.relative_to(logs_dir))
             return videos, photos
 
         videos, photos = await asyncio.to_thread(_copy_media)
@@ -976,23 +1156,19 @@ class DiveProcessingService:
         return f"{videos} video(s), {photos} photo(s)"
 
     async def _step_record(self, session: ProcessingSession, ctx: dict) -> str:
-        usb_dir: Path | None = ctx.get("usb_dir")
         dive_dir: Path | None = ctx.get("dive_dir")
-        if usb_dir is None:
-            raise StepSkipped("no USB stick")
-
+        record_dir: Path = ctx["bundle_dir"] / usb_layout.SYSTEM_LOGS / usb_layout.DIVE_RECORD
         dive_file: Path = ctx["dive_file"]
-        copied = 0
 
         def _copy_record() -> int:
             count = 0
-            written = _copy_verified(dive_file, usb_dir / dive_file.name)
-            _note_copy(ctx, usb_dir / dive_file.name, written)
+            written = _copy_verified(dive_file, record_dir / dive_file.name)
+            _note_copy(ctx, record_dir / dive_file.name, written)
             count += 1
             if dive_dir is not None:
                 for manifest in sorted(dive_dir.glob("*_manifest.json")):
-                    written = _copy_verified(manifest, usb_dir / manifest.name)
-                    _note_copy(ctx, usb_dir / manifest.name, written)
+                    written = _copy_verified(manifest, record_dir / manifest.name)
+                    _note_copy(ctx, record_dir / manifest.name, written)
                     count += 1
             return count
 
@@ -1001,16 +1177,15 @@ class DiveProcessingService:
 
     async def _step_verify_usb(self, session: ProcessingSession, ctx: dict) -> str:
         copied: list[tuple[Path, int | None]] = ctx.get("copied") or []
-        if ctx.get("usb_dir") is None:
-            raise StepSkipped("no USB stick")
         if not copied:
-            raise StepSkipped("nothing was copied to USB")
+            raise StepSkipped("nothing was saved")
+        where = "on USB" if ctx.get("on_usb") else "on the vehicle"
 
         def _verify() -> int:
             missing = [dest for dest, _ in copied if not dest.exists()]
             if missing:
                 names = ", ".join(p.name for p in missing[:5])
-                raise OSError(f"{len(missing)} file(s) missing on USB: {names}")
+                raise OSError(f"{len(missing)} file(s) missing {where}: {names}")
             # Compare against the source size rather than flagging anything
             # empty: a log the source system left empty is not a bad copy, and
             # failing here would discard an otherwise complete bundle.
@@ -1021,23 +1196,28 @@ class DiveProcessingService:
             ]
             if truncated:
                 names = ", ".join(p.name for p in truncated[:5])
-                raise OSError(f"{len(truncated)} truncated file(s) on USB: {names}")
+                raise OSError(f"{len(truncated)} truncated file(s) {where}: {names}")
             return len(copied)
 
         count = await asyncio.to_thread(_verify)
+        detail = f"{count} file(s) present and complete"
         released = await asyncio.to_thread(_release_copied_working_dir, ctx)
         if released:
-            return (
-                f"{count} file(s) present and non-empty; "
-                f"removed recording workspace {released}"
-            )
-        return f"{count} file(s) present and non-empty"
+            detail += f"; removed recording workspace {released}"
+        if ctx.get("release_transfer_source"):
+            moved = await asyncio.to_thread(_release_transferred_bundle, ctx)
+            if moved:
+                detail += f"; removed {moved} from the vehicle"
+        return detail
 
     async def _step_flush(self, session: ProcessingSession, ctx: dict) -> str:
-        if ctx.get("usb_dir") is None:
-            raise StepSkipped("no USB stick")
         await asyncio.to_thread(os.sync)
-        return "USB flushed; safe to remove"
+        if ctx.get("on_usb"):
+            return "USB flushed; safe to remove"
+        return (
+            f"saved on the vehicle at {ctx['bundle_dir']}; insert a flash drive "
+            "and process again to move it there"
+        )
 
 
 def _radcam_stamp_from_name(name: str) -> datetime | None:

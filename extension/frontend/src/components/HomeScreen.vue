@@ -85,6 +85,7 @@ const storageUsed = computed(() => storage.value?.used_percent ?? systemStatus.v
 const storageTotal = computed(() => storage.value?.total_gb ?? systemStatus.value?.storage_total_gb ?? 100)
 const storageAvailableGb = computed(() => storage.value?.available_gb ?? (storageTotal.value - (storage.value?.used_gb ?? systemStatus.value?.storage_used_gb ?? 0)))
 const storageType = computed(() => storage.value?.storage_type ?? 'SD Card')
+const recordingToVehicle = computed(() => storage.value?.recording_target === 'internal')
 // Live time-remaining: prefer the backend estimate (uses measured pack
 // current); fall back to the shared power model's typical-load estimate.
 // All pack/power constants come from ../lib/powerModel (single source).
@@ -704,6 +705,14 @@ const formatReleaseTime = (date: Date) => {
         style="color: #FCD869"
       >
         Mission loaded — ready for deployment.
+      </p>
+      <p
+        v-if="recordingToVehicle"
+        class="text-sm mt-1"
+        style="color: #FCD869"
+      >
+        No flash drive detected — video will be recorded on the vehicle's SD card,
+        which has limited space. Insert a flash drive before deploying for long dives.
       </p>
       <p
         v-if="receiptNotice"

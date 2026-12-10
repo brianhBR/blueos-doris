@@ -88,7 +88,7 @@ gi.require_version("Gst", "1.0")
 from gi.repository import Gst  # noqa: E402  (module-level import after require_version)
 
 from ..config import settings
-from . import usb_storage
+from . import usb_layout, usb_storage
 
 logger = logging.getLogger(__name__)
 
@@ -98,6 +98,7 @@ IPCAM_RTSP_DIRECT = os.environ.get(
 )
 
 _RESTART_BACKOFF_S = 1.0
+_SPACE_CHECK_INTERVAL_S = 30.0
 _MIN_GOOD_RUNTIME_S = 3.0
 _MAX_BACKOFF_S = 5.0
 _STOP_EOS_TIMEOUT_S = 5.0
@@ -312,10 +313,6 @@ async def is_camera_reachable(*, max_age_s: float = _REACHABILITY_TTL_S) -> bool
     return cached[1]
 
 
-def _data_root() -> Path:
-    return Path(os.environ.get("DORIS_DATA_ROOT", "/tmp/storage"))
-
-
 def _output_dir() -> tuple[Path, str]:
     """Return the recordings root + storage label (``"usb"`` or ``"internal"``).
 
@@ -324,13 +321,27 @@ def _output_dir() -> tuple[Path, str]:
     so a single dive's .ts segments, snapshots, finalised MP4s, and
     manifest are colocated and easy to keep / move / delete as a unit.
     """
-    sub = settings.ipcam_recordings_subdir.strip("/").strip()
-    usb_base = usb_storage.get_recording_dir_if_available(sub)
-    if usb_base is not None:
-        return Path(usb_base), "usb"
-    out = _data_root() / sub
+    out, storage = usb_layout.recording_root()
     out.mkdir(parents=True, exist_ok=True)
-    return out, "internal"
+    return out, storage
+
+
+def _internal_space_refusal() -> dict | None:
+    """Failure result when recording to the SD card would eat its reserve."""
+    if not usb_layout.internal_storage_low():
+        return None
+    free = usb_layout.internal_free_mb()
+    message = (
+        f"No flash drive and only {free:.0f} MB free on the vehicle "
+        f"(keeps {settings.internal_min_free_mb:.0f} MB for the system)"
+    )
+    logger.warning("RECORD refused: %s", message)
+    return {
+        "success": False,
+        "reason": "internal_storage_low",
+        "message": message,
+        "http_status": 507,
+    }
 
 
 def _dive_dir(root: Path, stamp: str) -> Path:
@@ -905,12 +916,27 @@ class RecordingSession:
         self._emit("pipeline_playing")
 
         exit_reason = "unknown"
+        next_space_check = 0.0
         try:
             # Main loop: poll the bus for ERROR / EOS while waiting for
             # the caller to request a stop.  100ms granularity is fine
             # for our needs (phase rotation uses the split-now action
             # signal directly, not the bus).
             while not self._user_stop.is_set():
+                now = asyncio.get_event_loop().time()
+                if self.storage == "internal" and now >= next_space_check:
+                    next_space_check = now + _SPACE_CHECK_INTERVAL_S
+                    if usb_layout.internal_storage_low():
+                        logger.warning(
+                            "RECORD stopping: vehicle storage below the %.0f MB reserve",
+                            settings.internal_min_free_mb,
+                        )
+                        self._emit("storage_low", free_mb=usb_layout.internal_free_mb())
+                        # Setting the stop flag takes the clean EOS path below,
+                        # so the segment being written is finalised, and the
+                        # watchdog does not restart the pipeline.
+                        self._user_stop.set()
+                        break
                 msg = bus.timed_pop_filtered(
                     0, Gst.MessageType.ERROR | Gst.MessageType.EOS,
                 )
@@ -1119,6 +1145,8 @@ async def start_recording(
             return result
 
         out_root, storage = _output_dir()
+        if storage == "internal" and (refusal := _internal_space_refusal()):
+            return refusal
         # Reuse the dive-scoped stamp if one already exists so a
         # descent -> (stop) -> on_bottom transition (or a finalize-less
         # restart) keeps writing under the same radcam_<stamp>_... prefix.
@@ -1358,7 +1386,7 @@ _fetch_camera_jpeg = fetch_camera_jpeg
 
 async def take_phase_snapshot(phase: str | None) -> dict:
     """Capture a single JPEG from the RTSP camera and save it under
-    ``<recordings>/dive_<stamp>/photos/radcam_<stamp>_<phase>_<seq>.jpg``.
+    ``<recordings>/dive_<stamp>/photos/<stamp>_<phase>_<seq>.jpg``.
 
     This is the TIMELAPSE primitive driven by the Lua dive script.
     Returns ``success=False, reason="recorder_active"`` (with an HTTP
@@ -1382,12 +1410,14 @@ async def take_phase_snapshot(phase: str | None) -> dict:
         }
 
     out_root, storage = _output_dir()
+    if storage == "internal" and (refusal := _internal_space_refusal()):
+        return refusal
     stamp = _ensure_dive_stamp()
     # Stills live in <dive_dir>/photos/ so they don't bury the dive's
     # data files (manifest, MP4s, telemetry logs) -- issue #37.
     out_dir = _dive_dir(out_root, stamp) / SNAPSHOT_SUBDIR
     seq = _next_snapshot_seq(stamp, phase_label)
-    filename = f"radcam_{stamp}_{phase_label}_{seq:05d}.jpg"
+    filename = f"{stamp}_{phase_label}_{seq:05d}.jpg"
     path = out_dir / filename
 
     jpeg, reason = await _fetch_camera_jpeg()

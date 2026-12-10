@@ -292,6 +292,9 @@ const setConnected = (connected: boolean) => {
             <Usb class="w-4 h-4" />
             The USB stick is safe to remove.
           </span>
+          <span v-else-if="processingSession?.saved_to === 'internal'" class="ml-1">
+            Saved on the vehicle; insert a flash drive and process again to move it.
+          </span>
         </span>
         <span v-else class="text-sm font-medium" style="color: #FF6B6B">
           Processing {{ processingSession?.dive_id }} failed:

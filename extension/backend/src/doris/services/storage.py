@@ -36,6 +36,7 @@ from ..models.media import (
     SyncStatus,
 )
 
+from . import usb_layout
 from .binlog import slug_for_dive
 from .usb_storage import iter_media_files_on_usb, iter_media_scan_roots
 
@@ -59,6 +60,9 @@ IPCAM_ROOT = DATA_ROOT / settings.ipcam_recordings_subdir.strip("/")
 # ("userdata", "ipcam_recordings"). Used to label internal recordings by
 # their per-dive folder instead of the generic "userdata" top-level dir.
 IPCAM_SUBDIR_PARTS = tuple(Path(settings.ipcam_recordings_subdir.strip("/")).parts)
+# Dive folders saved on the vehicle when no flash drive was mounted, laid out
+# like the stick (``userdata/DORIS/<date>_<dive>/``, see services.usb_layout).
+INTERNAL_DORIS_PARTS = ("userdata", usb_layout.doris_folder())
 
 # BlueOS bind-mount folders under DATA_ROOT — not user dive names.
 SYSTEM_TOP_LEVEL = frozenset(
@@ -68,6 +72,17 @@ RECORDER_DIR = "recorder"
 
 # External USB files use this prefix on ``MediaFile.id`` / download ``path=``.
 USB_MEDIA_PREFIX = "usb:"
+
+
+class PresetNameConflictError(ValueError):
+    """Raised when a preset name would overwrite a *different* preset.
+
+    Preset files are keyed by a slug of the name (see ``StorageService._slug``),
+    so two distinct names that slugify to the same stem (e.g. ``"Reef"`` and
+    ``"reef"``, or ``"Dive #1"`` and ``"Dive 1"``) collide on disk.  Saving is
+    rejected in that case so a near-duplicate name can't silently clobber an
+    existing preset; re-saving the *same* name just updates it.
+    """
 
 
 _LEGACY_PRESETS_MIGRATED = False
@@ -835,18 +850,39 @@ def _effective_created_at(path: Path, mtime_ts: float) -> datetime:
     return mtime_dt
 
 
-def _usb_layout_role(rel_under_mount: Path) -> tuple[str | None, bool]:
-    """Return ``(dive slug, is_vehicle_system)`` for a DORIS USB path.
+def _doris_layout_role(parts: tuple[str, ...]) -> tuple[str | None, bool]:
+    """Return ``(dive folder, is_vehicle_system)`` for a path inside ``DORIS/``.
 
-    ``DORIS/dives/<slug>/...`` is that dive's mission bundle.
-    ``DORIS/system/...`` holds vehicle diagnostics, not a dive product.
+    ``<date>_<dive>/...`` is that dive's folder, except the kernel and
+    extension logs under its ``System Logs``, which are vehicle diagnostics.
+    ``Unprocessed/dive_<stamp>/...`` is a recording not yet processed.
+    Sticks written before that layout used ``dives/<slug>/...`` for the dive
+    and ``system/...`` for diagnostics, and are still read.
     """
-    parts = rel_under_mount.parts
-    if len(parts) >= 2 and parts[0].lower() == "doris" and parts[1].lower() == "system":
+    if len(parts) < 2:
+        return None, False
+    top = parts[0]
+    if top.lower() == "system":
         return None, True
-    if len(parts) >= 3 and parts[0].lower() == "doris" and parts[1].lower() == "dives":
-        return parts[2], False
-    return None, False
+    if top.lower() == "dives" or top == usb_layout.UNPROCESSED:
+        return parts[1], False
+    if top.lower() in ("userdata", "binlogs"):
+        return None, False
+    if (
+        len(parts) >= 4
+        and parts[1] == usb_layout.SYSTEM_LOGS
+        and parts[2] in (usb_layout.KERNEL, usb_layout.EXTENSION)
+    ):
+        return None, True
+    return top, False
+
+
+def _usb_layout_role(rel_under_mount: Path) -> tuple[str | None, bool]:
+    """Return ``(dive folder, is_vehicle_system)`` for a DORIS USB path."""
+    parts = rel_under_mount.parts
+    if not parts or parts[0].lower() != usb_layout.doris_folder().lower():
+        return None, False
+    return _doris_layout_role(parts[1:])
 
 
 def _usb_file_to_media(
@@ -947,6 +983,29 @@ def _file_to_media(
     dive_name: str | None = None
     media_type = content_kind
 
+    # Dives processed without a flash drive keep the stick's layout under
+    # ``userdata/DORIS/``; the dive folder is the mission.
+    n = len(INTERNAL_DORIS_PARTS)
+    if len(parts) > n and parts[:n] == INTERNAL_DORIS_PARTS:
+        folder, vehicle_system = _doris_layout_role(parts[n:])
+        if vehicle_system:
+            media_type = MediaType.SYSTEM
+        else:
+            wn = _match_dive_window(dive_windows, eff_utc)
+            dive_name = _bin_log_dive_name(path.name, content_kind, bin_index) or (
+                wn.display_name if wn else folder
+            )
+        return MediaFile(
+            id=str(rel),
+            filename=path.name,
+            media_type=media_type,
+            size_bytes=stat.st_size,
+            created_at=eff,
+            mission_id=folder,
+            dive_name=dive_name,
+            download_url=f"/api/v1/media/download/{rel}",
+        )
+
     # Internal IP-camera recordings live under
     # ``userdata/ipcam_recordings/dive_<stamp>/`` — group them by that
     # per-dive folder rather than the generic "userdata" top-level dir.
@@ -1041,8 +1100,10 @@ class StorageService:
     ):
         self.root = root or DATA_ROOT
         self.media_root = media_root or RECORDER_ROOT
-        # Internal IP-camera recordings tree (used when no USB is mounted).
+        # Older internal IP-camera recordings tree, still read.
         self.ipcam_root = ipcam_root or IPCAM_ROOT
+        # Dives recorded or processed without a flash drive.
+        self.doris_root = self.root.joinpath(*INTERNAL_DORIS_PARTS)
         if not self.root.exists():
             self.root.mkdir(parents=True, exist_ok=True)
         if not self.media_root.exists() and not self.media_root.is_symlink():
@@ -1118,15 +1179,16 @@ class StorageService:
                 return files[offset : offset + limit]
 
             if mission_id:
-                search_root = self.media_root / mission_id
-                if not search_root.exists():
-                    # Fall back to the internal IP-camera tree so a dive
-                    # recorded without a USB stick is still browsable.
-                    alt = self.ipcam_root / mission_id
-                    if alt.exists():
-                        search_root = alt
-                    else:
-                        return []
+                # Dives recorded without a USB stick live on the vehicle.
+                candidates = (
+                    self.media_root / mission_id,
+                    self.doris_root / mission_id,
+                    self.doris_root / usb_layout.UNPROCESSED / mission_id,
+                    self.ipcam_root / mission_id,
+                )
+                search_root = next((c for c in candidates if c.is_dir()), None)
+                if search_root is None:
+                    return []
                 for path in search_root.rglob("*"):
                     try:
                         if not path.is_file():
@@ -1141,10 +1203,10 @@ class StorageService:
                     except (FileNotFoundError, PermissionError):
                         continue
             else:
-                # ``media_root`` and ``ipcam_root`` are sibling trees under
-                # DATA_ROOT; the latter only holds files when recording
-                # without a USB stick, so scanning both never double-counts.
-                for scan_root in (self.media_root, self.ipcam_root):
+                # These are sibling trees under DATA_ROOT; the last two only
+                # hold files saved without a USB stick, so scanning all of
+                # them never double-counts.
+                for scan_root in (self.media_root, self.doris_root, self.ipcam_root):
                     if not scan_root.exists():
                         continue
                     for path in scan_root.rglob("*"):
@@ -1232,9 +1294,18 @@ class StorageService:
                         )
                     )
 
-            # Internal IP-camera dives (recorded without a USB stick).
-            if self.ipcam_root.exists() and self.ipcam_root != self.media_root:
-                for entry in sorted(self.ipcam_root.iterdir(), reverse=True):
+            # Dives saved on the vehicle (recorded without a USB stick).
+            internal_dirs: list[Path] = []
+            if self.doris_root.is_dir():
+                for entry in sorted(self.doris_root.iterdir(), reverse=True):
+                    if entry.name == usb_layout.UNPROCESSED and entry.is_dir():
+                        internal_dirs.extend(sorted(entry.iterdir(), reverse=True))
+                    else:
+                        internal_dirs.append(entry)
+            if self.ipcam_root.is_dir() and self.ipcam_root != self.media_root:
+                internal_dirs.extend(sorted(self.ipcam_root.iterdir(), reverse=True))
+            if internal_dirs:
+                for entry in internal_dirs:
                     if not entry.is_dir():
                         continue
                     images, videos, data_files, total_size, latest_date = (
@@ -1460,9 +1531,27 @@ class StorageService:
         return self._presets_dir / "_active.json"
 
     async def save_camera_preset(self, preset: CameraPreset) -> CameraPreset:
-        """Persist a camera preset as JSON (camera-native keys via by_alias)."""
-        preset.updated_at = datetime.now(timezone.utc)
+        """Persist a camera preset as JSON (camera-native keys via by_alias).
+
+        Rejects a *different* preset whose name slugifies to the same filename
+        as an existing one (raises :class:`PresetNameConflictError`), so a
+        near-duplicate name can't silently overwrite another preset.  Re-saving
+        the same name just updates it in place.
+        """
         path = self._presets_dir / f"{self._slug(preset.name)}.json"
+        if path.is_file():
+            try:
+                existing = CameraPreset.model_validate_json(path.read_text())
+                existing_name = existing.name
+            except Exception:  # noqa: BLE001 - unreadable/legacy file: treat as updatable
+                existing_name = None
+            if existing_name is not None and existing_name != preset.name:
+                raise PresetNameConflictError(
+                    f"A preset named {existing_name!r} already uses the same "
+                    f"identifier ({self._slug(preset.name)!r}). Choose a more "
+                    f"distinct name, or delete that preset first."
+                )
+        preset.updated_at = datetime.now(timezone.utc)
         path.write_text(preset.model_dump_json(indent=2, by_alias=True))
         logger.info(f"Camera preset saved: {preset.name} -> {path}")
         return preset
