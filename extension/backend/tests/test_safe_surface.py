@@ -388,6 +388,19 @@ def test_agt_only_config_can_start_mission():
     assert any("Navigator release output" in w for w in readiness["warnings"])
 
 
+def test_blocker_names_the_mismatched_frame_parameter():
+    service = SafeSurfaceService()
+    frame = {
+        "frame_applied": False,
+        "relay": {"ok": True},
+        "critical_mismatches": {"SCR_ENABLE": {"expected": 1, "actual": 0.0}},
+    }
+    readiness = service.evaluate_release_readiness(OLD_FIRMWARE, frame)
+    assert readiness["ready"] is False
+    assert any("SCR_ENABLE is 0.0" in b for b in readiness["blockers"])
+    assert not any("RELAY1_FUNCTION" in b for b in readiness["blockers"])
+
+
 def test_losing_both_release_paths_blocks_mission():
     service = SafeSurfaceService()
     frame = {"frame_applied": False, "relay": {"ok": False}}
