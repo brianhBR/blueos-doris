@@ -60,9 +60,9 @@ DEFAULT_KEY_PARAMS = [
 # Battery packs DORIS is flown with. BATT_CAPACITY is not used for any
 # decision on the vehicle, so a value outside this list only warns.
 BATTERY_CAPACITY_OPTIONS = [
-    {"capacity_mah": 20000, "label": "20 Ah LiPo"},
+    {"capacity_mah": 10000, "label": "1x 10 Ah LiPo"},
+    {"capacity_mah": 20000, "label": "2x 10 Ah LiPo (20 Ah)"},
     {"capacity_mah": 18000, "label": "18 Ah Li-ion"},
-    {"capacity_mah": 10000, "label": "10 Ah"},
 ]
 BATTERY_CAPACITY_VALUES = {o["capacity_mah"] for o in BATTERY_CAPACITY_OPTIONS}
 
