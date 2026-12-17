@@ -14,10 +14,12 @@ visible at :data:`BINLOG_DIR` ``/tmp/storage/firmware/logs``.
 Selection rules (see :func:`select_bin_logs_for_dive`):
 
 1. Primary: every BIN whose log number is in
-   ``[bin_log_start_num + 1, current_LASTLOG]`` (range captured at dive
-   start).  ``bin_log_start_num + 1`` because the LASTLOG read at dive
-   start is the *previous* completed log; the dive's own arm cycle bumps
-   the counter by at least one.
+   ``[bin_log_start_num + 1, bin_log_end_num]``, the LASTLOG values read at
+   dive start and close.  ``bin_log_start_num + 1`` because the LASTLOG read
+   at dive start is the *previous* completed log; the dive's own arm cycle
+   bumps the counter by at least one.  Dives closed before the end number
+   was recorded use the current LASTLOG, cut at the first log still written
+   after the dive ended.
 2. Fallback (no ``bin_log_start_num`` recorded, e.g. a legacy dive or
    the LASTLOG file was unreadable): pick BIN files whose *active write
    interval* overlaps the dive window.  A BIN file ``N`` has been
@@ -41,7 +43,7 @@ from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import usb_storage
+from . import usb_layout
 
 logger = logging.getLogger(__name__)
 
@@ -130,14 +132,44 @@ def _parse_iso_to_utc(value: object) -> datetime | None:
     return dt.astimezone(timezone.utc)
 
 
-def _bin_log_start_num(record: dict) -> int | None:
-    raw = record.get("bin_log_start_num")
+def _record_int(record: dict, key: str) -> int | None:
+    raw = record.get(key)
     if raw is None:
         return None
     try:
         return int(raw)
     except (TypeError, ValueError):
         return None
+
+
+def _bin_log_start_num(record: dict) -> int | None:
+    return _record_int(record, "bin_log_start_num")
+
+
+def _drop_logs_after_dive(
+    logs: list[tuple[int, Path]], dive_record: dict
+) -> list[tuple[int, Path]]:
+    """Cut a log range at the first log that was still written after the dive.
+
+    For dives closed without ``bin_log_end_num``, LASTLOG has moved on with
+    every arm cycle since, so the range runs to whatever was logged last.
+    One log finishing after the dive end is kept, since the dive's own arm
+    cycle may still have been writing it, but none after that.
+    """
+    ended = _parse_iso_to_utc(dive_record.get("ended_at"))
+    if ended is None:
+        return logs
+    hi = ended + timedelta(seconds=_FALLBACK_POST_S)
+    kept: list[tuple[int, Path]] = []
+    for num, path in logs:
+        kept.append((num, path))
+        try:
+            mtime = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
+        except OSError:
+            continue
+        if mtime > hi:
+            break
+    return kept
 
 
 def select_bin_logs_for_dive(
@@ -159,7 +191,10 @@ def select_bin_logs_for_dive(
             return False
 
     start_num = _bin_log_start_num(dive_record)
+    end_num = _record_int(dive_record, "bin_log_end_num")
     current = read_lastlog_num(base)
+    if end_num is not None:
+        current = end_num if current is None else min(current, end_num)
 
     primary: list[tuple[int, Path]] = []
     if start_num is not None and current is not None and current > start_num:
@@ -172,6 +207,8 @@ def select_bin_logs_for_dive(
         ]
     if primary:
         primary.sort(key=lambda x: x[0])
+        if end_num is None:
+            primary = _drop_logs_after_dive(primary, dive_record)
         return [p for _, p in primary]
 
     # Fallback: pick BINs whose *active write interval* overlaps the dive window.
@@ -333,8 +370,13 @@ async def archive_dive_bin_logs(
     dive_file: Path,
     *,
     logs_dir: Path | None = None,
+    dest_dir: Path | None = None,
 ) -> dict:
-    """Locate this dive's BIN log(s), copy them to USB, update the record.
+    """Locate this dive's BIN log(s), copy them out, update the record.
+
+    ``dest_dir`` defaults to the dive's ``System Logs/autopilot`` folder on
+    the USB stick; post-dive processing passes the folder it is filling,
+    which is on the vehicle when no stick is mounted.
 
     Idempotent: re-running replaces ``bin_log_files`` / ``bin_log_status``
     with the latest result.  Returns a JSON-friendly status dict.
@@ -356,19 +398,25 @@ async def archive_dive_bin_logs(
         return {"status": "no_match", "files": []}
 
     slug = slug_for_dive(record, dive_file)
-    # Mission product: live with the rest of this dive, not in a shared binlogs/.
-    usb_dir = usb_storage.get_recording_dir_if_available(f"dives/{slug}/autopilot")
-    if usb_dir is None:
-        logger.warning(
-            "BIN archive: USB unavailable; skipping copy for %s (%d files matched)",
-            dive_file.name,
-            len(src_paths),
+    if dest_dir is None:
+        usb_root = usb_layout.usb_root()
+        if usb_root is None:
+            logger.warning(
+                "BIN archive: USB unavailable; skipping copy for %s (%d files matched)",
+                dive_file.name,
+                len(src_paths),
+            )
+            _set_archive_status(record, status="skipped_no_usb", files=[])
+            _write_record(dive_file, record)
+            return {"status": "skipped_no_usb", "matched": len(src_paths)}
+        dest_dir = (
+            usb_root
+            / usb_layout.bundle_dir_name(record, dive_file)
+            / usb_layout.SYSTEM_LOGS
+            / usb_layout.AUTOPILOT
         )
-        _set_archive_status(record, status="skipped_no_usb", files=[])
-        _write_record(dive_file, record)
-        return {"status": "skipped_no_usb", "matched": len(src_paths)}
 
-    dest_root = Path(usb_dir)
+    dest_root = dest_dir
 
     written: list[str] = []
     last_error: str | None = None

@@ -194,6 +194,26 @@ def _agt_release_reasons(protocol: dict, firmware: dict) -> list[str]:
     return reasons
 
 
+def _navigator_release_reasons(frame: dict) -> list[str]:
+    """Explain why the Navigator release path cannot be relied on."""
+    reasons = []
+    if not frame.get("relay", {}).get("ok"):
+        reasons.append(
+            "Navigator release output is unavailable: RELAY1_FUNCTION, "
+            "RELAY1_PIN, or SERVO14_FUNCTION does not match the frame"
+        )
+    mismatches = frame.get("critical_mismatches") or {}
+    if mismatches:
+        details = ", ".join(
+            f"{name} is {entry.get('actual')} (frame expects {entry.get('expected')})"
+            for name, entry in sorted(mismatches.items())
+        )
+        reasons.append(f"Frame parameters do not match: {details}")
+    elif not frame.get("frame_applied"):
+        reasons.append("Frame parameters could not be read from the autopilot")
+    return reasons
+
+
 def _capability_mask(value: object) -> int | None:
     """Decode a small finite nonnegative integer capability mask."""
     if isinstance(value, bool):
@@ -629,10 +649,7 @@ class SafeSurfaceService:
         )
         agt_ok = bool(protocol["agt_release_path_ok"])
         agt_reasons = _agt_release_reasons(protocol, firmware)
-        navigator_reasons = [] if navigator_ok else [
-            "Navigator release output is unavailable: RELAY1_FUNCTION, "
-            "RELAY1_PIN, or SERVO14_FUNCTION does not match the frame"
-        ]
+        navigator_reasons = [] if navigator_ok else _navigator_release_reasons(frame)
 
         blockers: list[str] = []
         warnings: list[str] = []

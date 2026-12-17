@@ -20,7 +20,7 @@ import {
   mdiBugOutline,
   mdiWeight,
 } from '@mdi/js'
-import { useSensors } from '../composables/useApi'
+import { useBatteryCapacity, useSensors } from '../composables/useApi'
 import type { SensorModule as ApiSensorModule } from '../composables/useApi'
 import type { Screen } from '../types'
 
@@ -750,6 +750,15 @@ const releaseTestActive = ref(false)
 const releaseTestError = ref('')
 let releaseKeepAlive: number | undefined
 
+const {
+  status: batteryCapacity,
+  saving: batteryCapacitySaving,
+  error: batteryCapacityError,
+  fetchBatteryCapacity,
+  setBatteryCapacity,
+} = useBatteryCapacity()
+const batteryAdvancedOpen = ref(false)
+
 async function setReleaseTest(active: boolean): Promise<boolean> {
   try {
     const resp = await fetch('/api/v1/release/test', {
@@ -868,6 +877,7 @@ let pollInterval: number | undefined
 onMounted(() => {
   fetchModules()
   void fetchAgtShutdownPolicy()
+  void fetchBatteryCapacity()
   pollInterval = setInterval(fetchModules, 5000) as unknown as number
 })
 
@@ -1678,6 +1688,55 @@ const getStatusColor = (moduleStatus: string) => {
         <p v-if="releaseTestError" class="mt-1.5 text-xs" style="color: #F87171">
           {{ releaseTestError }}
         </p>
+      </div>
+
+      <!-- Battery capacity (advanced) -->
+      <div
+        class="mt-4 rounded-lg p-4"
+        style="background-color: rgba(14, 36, 70, 0.5); border: 1px solid rgba(65, 185, 195, 0.2)"
+      >
+        <button
+          type="button"
+          class="w-full flex items-center justify-between text-left"
+          @click="batteryAdvancedOpen = !batteryAdvancedOpen"
+        >
+          <span class="text-white">Battery Pack (Advanced)</span>
+          <span class="text-sm" style="color: #96EEF2">
+            {{ batteryCapacity?.capacity_mah != null ? `${batteryCapacity.capacity_mah} mAh` : '—' }}
+            {{ batteryAdvancedOpen ? '−' : '+' }}
+          </span>
+        </button>
+        <div v-if="batteryAdvancedOpen" class="mt-3 space-y-2">
+          <p class="text-xs leading-relaxed" style="color: rgba(150, 238, 242, 0.65)">
+            Sets the autopilot's BATT_CAPACITY to match the installed pack. It is not used
+            to start or end a dive.
+          </p>
+          <div class="flex flex-wrap gap-2">
+            <button
+              v-for="option in batteryCapacity?.options ?? []"
+              :key="option.capacity_mah"
+              type="button"
+              :disabled="batteryCapacitySaving"
+              class="px-3 py-2 rounded-lg text-sm transition-all disabled:opacity-50"
+              :style="option.capacity_mah === batteryCapacity?.capacity_mah
+                ? { backgroundColor: 'rgba(65, 185, 195, 0.35)', border: '1px solid #41B9C3', color: '#FFFFFF' }
+                : { backgroundColor: 'rgba(14, 36, 70, 0.5)', border: '1px solid rgba(65, 185, 195, 0.3)', color: '#96EEF2' }"
+              @click="setBatteryCapacity(option.capacity_mah)"
+            >
+              {{ option.label }}
+            </button>
+          </div>
+          <p
+            v-if="batteryCapacity && batteryCapacity.capacity_mah != null && !batteryCapacity.known"
+            class="text-xs"
+            style="color: #FFD180"
+          >
+            {{ batteryCapacity.capacity_mah }} mAh is not one of the known packs.
+          </p>
+          <p v-if="batteryCapacityError" class="text-xs" style="color: #F87171">
+            {{ batteryCapacityError }}
+          </p>
+        </div>
       </div>
     </div>
   </div>

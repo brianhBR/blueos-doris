@@ -57,6 +57,15 @@ DEFAULT_KEY_PARAMS = [
     "SERVO14_MAX",
 ]
 
+# Battery packs DORIS is flown with. BATT_CAPACITY is not used for any
+# decision on the vehicle, so a value outside this list only warns.
+BATTERY_CAPACITY_OPTIONS = [
+    {"capacity_mah": 10000, "label": "1x 10 Ah LiPo"},
+    {"capacity_mah": 20000, "label": "2x 10 Ah LiPo (20 Ah)"},
+    {"capacity_mah": 18000, "label": "18 Ah Li-ion"},
+]
+BATTERY_CAPACITY_VALUES = {o["capacity_mah"] for o in BATTERY_CAPACITY_OPTIONS}
+
 
 def _mavlink2rest_ws_url() -> str:
     base = blueos_services.mavlink2rest
@@ -301,9 +310,18 @@ class FrameService:
         )
         battery_ok = all(
             self._compare_param(params.get(p, -999), frame_params.get(p, -998))
-            for p in ("BATT_CAPACITY", "BATT_MONITOR", "BATT_VOLT_PIN", "BATT_CURR_PIN")
+            for p in ("BATT_MONITOR", "BATT_VOLT_PIN", "BATT_CURR_PIN")
             if p in frame_params
         )
+        capacity = int(params.get("BATT_CAPACITY", -1))
+        capacity_known = capacity in BATTERY_CAPACITY_VALUES
+
+        warnings = []
+        if "BATT_CAPACITY" in params and not capacity_known:
+            known = ", ".join(o["label"] for o in BATTERY_CAPACITY_OPTIONS)
+            warnings.append(
+                f"Battery capacity {capacity} mAh is not a known DORIS pack ({known})"
+            )
 
         return {
             "orientation": orientation_map.get(
@@ -333,8 +351,9 @@ class FrameService:
             },
             "battery": {
                 "ok": battery_ok,
-                "capacity": int(params.get("BATT_CAPACITY", -1)),
-                "expected_capacity": int(frame_params.get("BATT_CAPACITY", -1)),
+                "capacity": capacity,
+                "capacity_known": capacity_known,
+                "default_capacity": int(frame_params.get("BATT_CAPACITY", -1)),
                 "monitor": int(params.get("BATT_MONITOR", -1)),
                 "volt_pin": int(params.get("BATT_VOLT_PIN", -1)),
                 "curr_pin": int(params.get("BATT_CURR_PIN", -1)),
@@ -342,7 +361,31 @@ class FrameService:
             "frame_applied": len(critical_mismatches) == 0 and len(params) > 0,
             "critical_mismatches": critical_mismatches,
             "other_mismatches": other_mismatches,
+            "warnings": warnings,
         }
+
+    async def get_battery_capacity(self) -> dict:
+        """Report the autopilot's BATT_CAPACITY and the selectable packs."""
+        value = await self._read_param("BATT_CAPACITY")
+        capacity = int(value) if value is not None else None
+        return {
+            "capacity_mah": capacity,
+            "known": capacity in BATTERY_CAPACITY_VALUES,
+            "options": BATTERY_CAPACITY_OPTIONS,
+        }
+
+    async def set_battery_capacity(self, capacity_mah: int) -> dict:
+        """Write BATT_CAPACITY for one of the known DORIS battery packs."""
+        if capacity_mah not in BATTERY_CAPACITY_VALUES:
+            return {
+                "success": False,
+                "error": f"{capacity_mah} mAh is not a known DORIS battery pack",
+            }
+        ok = await self._set_and_verify_param("BATT_CAPACITY", float(capacity_mah))
+        if not ok:
+            return {"success": False, "error": "Autopilot did not confirm BATT_CAPACITY"}
+        logger.info("BATT_CAPACITY set to %d mAh", capacity_mah)
+        return {"success": True, "capacity_mah": capacity_mah}
 
     async def apply_frame_if_needed(self, frame_name: str = "doris") -> bool:
         """Apply the frame on first install only.

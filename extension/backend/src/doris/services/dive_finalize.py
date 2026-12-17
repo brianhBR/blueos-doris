@@ -62,17 +62,18 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 import re
 import shutil
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from ..config import settings
 from . import ip_camera_recorder as iprec
-from . import persistent_log, usb_storage
+from . import persistent_log, usb_layout
 
 logger = logging.getLogger(__name__)
+
+# Persistent vehicle logs (and their rotations) carried with each dive.
+_VEHICLE_LOG_PREFIXES = ("doris.log", "power.log", "dmesg.log")
 
 # Files produced by the recorder pipeline.  Two filename forms are
 # accepted; both must round-trip through this regex so finalize can
@@ -101,9 +102,10 @@ _TS_RE = re.compile(
 )
 
 # TIMELAPSE snapshots:
-#   radcam_20260502_013722_on_bottom_00001.jpg
+#   20260502_013722_on_bottom_00001.jpg
+# Builds before the prefix was dropped wrote radcam_20260502_013722_...jpg.
 _JPG_RE = re.compile(
-    r"^radcam_(?P<stamp>\d{8}_\d{6})_(?P<phase>[a-z0-9_]+)"
+    r"^(?:radcam_)?(?P<stamp>\d{8}_\d{6})_(?P<phase>[a-z0-9_]+)"
     r"_(?P<seq>\d{5})\.jpg$"
 )
 
@@ -142,12 +144,7 @@ def _group_start_stamp(files: list[Path]) -> str | None:
 
 def _recordings_dir() -> Path:
     """Resolve the active recordings directory (USB preferred, then internal)."""
-    sub = settings.ipcam_recordings_subdir.strip("/").strip()
-    usb = usb_storage.get_recording_dir_if_available(sub)
-    if usb is not None:
-        return Path(usb)
-    data_root = Path(os.environ.get("DORIS_DATA_ROOT", "/tmp/storage"))
-    return data_root / sub
+    return usb_layout.recording_root()[0]
 
 
 async def _ffprobe_duration_s(path: Path) -> float | None:
@@ -171,15 +168,17 @@ async def _ffprobe_duration_s(path: Path) -> float | None:
         return None
 
 
-def _copy_diagnostic_logs(rec_dir: Path, dest_dir: Path | None = None) -> dict:
-    """Copy the persistent doris/dmesg logs.
+def _copy_diagnostic_logs(
+    rec_dir: Path, dest_dir: Path | None = None, *, by_kind: bool = False,
+) -> dict:
+    """Copy the persistent doris/power/dmesg logs.
 
     The canonical logs live on *internal* storage
     (``persistent_log.LOG_DIR``).  ``dest_dir`` is where this copy lands.
     Finalize passes the recording folder and the logs sit in its ``logs/``
-    subdir until post-dive processing moves them to ``DORIS/system/logs/``
-    on the stick.  Processing passes that system directory directly so the
-    dive folder stays limited to mission products.
+    subdir as a snapshot.  Processing passes the dive's ``System Logs``
+    folder with ``by_kind`` set, which files each log under ``kernel/`` or
+    ``extension/``.
 
     Synchronous (runs in an executor); strictly best-effort -- a copy
     failure is logged and summarised but never raises into finalize.
@@ -196,11 +195,14 @@ def _copy_diagnostic_logs(rec_dir: Path, dest_dir: Path | None = None) -> dict:
         for src in sorted(src_dir.iterdir()):
             if not src.is_file():
                 continue
-            if not (src.name.startswith("doris.log")
-                    or src.name.startswith("dmesg.log")):
+            if not src.name.startswith(_VEHICLE_LOG_PREFIXES):
                 continue
+            target_dir = logs_dir
+            if by_kind:
+                target_dir = logs_dir / usb_layout.vehicle_log_subdir(src.name)
+                target_dir.mkdir(parents=True, exist_ok=True)
             try:
-                shutil.copy2(src, logs_dir / src.name)
+                shutil.copy2(src, target_dir / src.name)
                 out["copied"].append(src.name)
             except OSError as e:
                 logger.warning("FINALIZE log copy failed for %s: %s", src.name, e)
@@ -758,7 +760,7 @@ async def _finalize_interval_by_part_legacy(
 
 async def finalize_dive(
     stamp: str | None = None, bottom_mode: int | None = None,
-    delete_sources: bool = True,
+    delete_sources: bool = True, rec_root: Path | None = None,
 ) -> dict:
     """Group this dive's segments by phase, produce per-phase MP4s.
 
@@ -776,6 +778,10 @@ async def finalize_dive(
     ``.ts`` on disk; the paths that would have been unlinked are listed
     per phase and unioned into the manifest's ``pending_deletions`` so
     a deferred job can verify the outputs before removing them.
+
+    ``rec_root`` is the folder holding ``dive_<stamp>/``.  Processing passes
+    the one it found the dive in, which may not be where a new recording
+    would go (the stick was inserted or pulled since).
 
     Returns a manifest dict.  Does nothing (``success=true``, empty
     phase list) if no matching files exist -- e.g. pure-TIMELAPSE dives
@@ -804,7 +810,7 @@ async def finalize_dive(
             "phases": [], "snapshots": [], "pending_deletions": [],
         }
 
-    rec_root = _recordings_dir()
+    rec_root = rec_root or _recordings_dir()
     if not rec_root.is_dir():
         return {
             "success": True, "reason": "no_recordings_dir",

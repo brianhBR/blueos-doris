@@ -11,6 +11,8 @@ class StorageInfo(BaseModel):
     available_gb: float
     used_percent: float  # Frontend expects used_percent
     storage_type: str = "SD Card"
+    # Where a new recording would be written: "usb" or "internal".
+    recording_target: str = "internal"
 
 
 class BatteryInfo(BaseModel):

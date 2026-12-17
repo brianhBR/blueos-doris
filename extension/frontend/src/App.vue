@@ -2,7 +2,7 @@
 import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
 import { HardDrive, Loader2, AlertTriangle, Clock, CircleCheck, CircleX, Usb, X } from 'lucide-vue-next'
 import type { Screen, DiveData } from './types'
-import { useDiveControl, useDiveProcessing, useNotifications, useStorageMigration, useArmingStatus } from './composables/useApi'
+import { useDiveControl, useDiveProcessing, useNotifications, useStorageMigration, useArmingStatus, useSafeSurfaceStatus } from './composables/useApi'
 import Navigation from './components/Navigation.vue'
 import Footer from './components/Footer.vue'
 import HomeScreen from './components/HomeScreen.vue'
@@ -52,6 +52,16 @@ const activeBannerStyle = computed(() =>
 // already says pre-arm checks are failing.
 const armingReasons = computed(() =>
   (armingStatus.value?.reasons ?? []).map(r => r.text.replace(/^(PreArm:|Arm:)\s*/i, '').trim())
+)
+
+// Anything that makes /dive/start refuse a mission must be visible before
+// the operator presses Load Mission, not only after it silently fails.
+const { status: safeSurfaceStatus, fetchSafeSurfaceStatus } = useSafeSurfaceStatus()
+const missionBlockers = computed(() =>
+  isDiveActive.value ? [] : (safeSurfaceStatus.value?.blockers ?? []),
+)
+const vehicleWarnings = computed(() =>
+  isDiveActive.value ? [] : (safeSurfaceStatus.value?.frame?.warnings ?? []),
 )
 
 // Post-dive processing runs for minutes; the bar keeps it visible on every
@@ -153,8 +163,13 @@ let divePolling: number | undefined
 let notifPolling: number | undefined
 let migrationPolling: number | undefined
 let clockPolling: number | undefined
+let safeSurfacePolling: number | undefined
 onMounted(() => {
   syncVehicleClock()
+  fetchSafeSurfaceStatus()
+  safeSurfacePolling = setInterval(() => {
+    if (!isDiveActive.value) fetchSafeSurfaceStatus()
+  }, 30000) as unknown as number
   fetchDiveStatus()
   fetchDiveMission()
   fetchUnreadCount()
@@ -170,6 +185,7 @@ onUnmounted(() => {
   if (notifPolling) clearInterval(notifPolling)
   if (migrationPolling) clearInterval(migrationPolling)
   if (clockPolling) clearInterval(clockPolling)
+  if (safeSurfacePolling) clearInterval(safeSurfacePolling)
 })
 const selectedDiveData = ref<DiveData | null>(null)
 const releaseWeightBy = ref<'datetime' | 'elapsed'>('elapsed')
@@ -242,6 +258,31 @@ const setConnected = (connected: boolean) => {
     </div>
 
     <div
+      v-if="missionBlockers.length"
+      class="w-full py-2.5 px-4 flex flex-col items-center gap-1"
+      style="background-color: rgba(221, 44, 29, 0.18); border-bottom: 1px solid rgba(221, 44, 29, 0.6); font-family: Montserrat, sans-serif"
+    >
+      <div class="flex items-center gap-2">
+        <AlertTriangle class="w-4 h-4 flex-shrink-0" style="color: #DD2C1D" />
+        <span class="text-sm font-semibold" style="color: #FF6B6B">Missions cannot be loaded</span>
+      </div>
+      <ul class="text-xs text-center" style="color: #FF6B6B; opacity: 0.95">
+        <li v-for="(blocker, idx) in missionBlockers" :key="idx">{{ blocker }}</li>
+      </ul>
+    </div>
+
+    <div
+      v-if="vehicleWarnings.length"
+      class="w-full py-2 px-4 flex flex-col items-center gap-1"
+      style="background-color: rgba(255, 153, 55, 0.18); border-bottom: 1px solid rgba(255, 153, 55, 0.55); font-family: Montserrat, sans-serif"
+    >
+      <div v-for="(warning, idx) in vehicleWarnings" :key="idx" class="flex items-center gap-2">
+        <AlertTriangle class="w-4 h-4 flex-shrink-0" style="color: #FF9937" />
+        <span class="text-sm" style="color: #FFD180">{{ warning }}</span>
+      </div>
+    </div>
+
+    <div
       v-if="migrationActive"
       class="w-full py-3 px-4 flex items-center justify-center gap-3"
       style="background: linear-gradient(90deg, #0E2446 0%, #004D64 100%); border-bottom: 1px solid rgba(65, 185, 195, 0.4); font-family: Montserrat, sans-serif"
@@ -291,6 +332,9 @@ const setConnected = (connected: boolean) => {
           <span v-if="processingSession?.safe_to_remove_usb" class="inline-flex items-center gap-1 ml-1">
             <Usb class="w-4 h-4" />
             The USB stick is safe to remove.
+          </span>
+          <span v-else-if="processingSession?.saved_to === 'internal'" class="ml-1">
+            Saved on the vehicle; insert a flash drive and process again to move it.
           </span>
         </span>
         <span v-else class="text-sm font-medium" style="color: #FF6B6B">

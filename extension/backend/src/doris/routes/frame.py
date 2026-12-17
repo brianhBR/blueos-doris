@@ -6,7 +6,7 @@ Exposes endpoints to view, apply, and inspect the DORIS vehicle frame.
 import json
 import logging
 
-from robyn import Robyn
+from robyn import Response, Robyn
 
 from ..services.frame import FrameService
 
@@ -47,6 +47,36 @@ def register_frame_routes(app: Robyn) -> None:
         except Exception as e:
             logger.error("Failed to fetch vehicle params: %s", e)
             return json.dumps({"error": str(e)})
+
+    @app.get("/api/v1/frame/battery-capacity")
+    async def get_battery_capacity():
+        """Report BATT_CAPACITY and the selectable DORIS battery packs."""
+        try:
+            return json.dumps(await frame_service.get_battery_capacity())
+        except Exception as e:
+            logger.error("Failed to read battery capacity: %s", e)
+            return json.dumps({"error": str(e)})
+
+    @app.post("/api/v1/frame/battery-capacity")
+    async def set_battery_capacity(request):
+        """Set BATT_CAPACITY. JSON body: {"capacity_mah": 20000}"""
+        try:
+            body = json.loads(request.body) if request.body else {}
+            capacity_mah = int(body["capacity_mah"])
+        except (json.JSONDecodeError, TypeError, KeyError, ValueError):
+            return Response(
+                status_code=400,
+                description=json.dumps({"success": False, "error": "Provide 'capacity_mah'"}),
+                headers={"Content-Type": "application/json"},
+            )
+        result = await frame_service.set_battery_capacity(capacity_mah)
+        if not result["success"]:
+            return Response(
+                status_code=400,
+                description=json.dumps(result),
+                headers={"Content-Type": "application/json"},
+            )
+        return json.dumps(result)
 
     @app.post("/api/v1/frame/apply")
     async def apply_frame(request):

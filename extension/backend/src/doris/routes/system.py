@@ -150,6 +150,7 @@ def register_system_routes(app: Robyn) -> None:
                 "applied": frame.get("frame_applied", False),
                 "release": frame.get("relay", {}),
                 "critical_mismatches": frame.get("critical_mismatches", {}),
+                "warnings": frame.get("warnings", []),
             },
         })
 

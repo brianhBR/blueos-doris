@@ -14,6 +14,7 @@ from robyn import Response, Robyn
 from ..models.camera import CameraPreset, CameraSettingsBundle
 from ..services.br4kcam import Br4kcamError
 from ..services.camera_presets import CameraPresetService, NoCameraError
+from ..services.storage import PresetNameConflictError
 
 logger = logging.getLogger(__name__)
 
@@ -163,6 +164,8 @@ def register_camera_routes(app: Robyn) -> None:
                 preset = CameraPreset.model_validate(data)
                 saved = await storage.save_camera_preset(preset)
             return _json(saved.model_dump_json(by_alias=True))
+        except PresetNameConflictError as e:
+            return _error(str(e), 409)
         except (Br4kcamError, NoCameraError) as e:
             return _error(str(e), _camera_error_status(e))
         except Exception as e:
@@ -179,6 +182,8 @@ def register_camera_routes(app: Robyn) -> None:
             preset = CameraPreset.model_validate(data)
             saved = await storage.save_camera_preset(preset)
             return _json(saved.model_dump_json(by_alias=True))
+        except PresetNameConflictError as e:
+            return _error(str(e), 409)
         except Exception as e:
             return _error(f"Invalid preset file: {e}", 400)
 
@@ -207,6 +212,8 @@ def register_camera_routes(app: Robyn) -> None:
             preset = CameraPreset.model_validate(data)
             saved = await storage.save_camera_preset(preset)
             return _json(saved.model_dump_json(by_alias=True))
+        except PresetNameConflictError as e:
+            return _error(str(e), 409)
         except Exception as e:
             return _error(str(e), 400)
 

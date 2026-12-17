@@ -4,12 +4,12 @@ import json
 import mimetypes
 import os
 from pathlib import Path
-from urllib.parse import quote, unquote
+from urllib.parse import quote, unquote_plus
 
 from robyn import Response, Robyn
 
 from ..models.media import MediaType
-from ..services.storage import StorageService, USB_MEDIA_PREFIX, media_abs_path_from_download_id
+from ..services.storage import USB_MEDIA_PREFIX, StorageService, media_abs_path_from_download_id
 
 # Where the static streaming endpoints live. The actual file streaming is
 # handled by Robyn's ``serve_directory`` (backed by ``actix_files::Files``)
@@ -21,6 +21,20 @@ _RAW_USB_HOST_MNT_PREFIX = "/api/v1/media/raw/host_mnt"
 
 _USB_PORTABLE_BASE = Path(os.environ.get("DORIS_USB_MOUNT_POINT", "/mnt/usb"))
 _USB_HOST_MNT_BASE = Path("/mnt")
+
+
+def media_id_from_query(value: str | None) -> str:
+    """Decode a media id from a query parameter.
+
+    The data page builds this with ``URLSearchParams``, which encodes a
+    space as ``+``. ``urllib.parse.unquote`` leaves that plus in place, so
+    a folder such as ``System Logs`` never matched a file on disk and the
+    download button reported the file missing without starting a save.
+    ``unquote_plus`` accepts both ``+`` and ``%20``.
+    """
+    if not value:
+        return ""
+    return unquote_plus(value)
 
 
 def _quote_segments(rel: str) -> str:
@@ -71,7 +85,7 @@ def register_media_routes(app: Robyn) -> None:
         """Get list of media files with optional filtering."""
         try:
             raw_mission_id = request.query_params.get("mission_id", None)
-            mission_id = unquote(raw_mission_id) if raw_mission_id else None
+            mission_id = media_id_from_query(raw_mission_id) or None
             media_type_str = request.query_params.get("type", None)
             limit = int(request.query_params.get("limit", "50"))
             offset = int(request.query_params.get("offset", "0"))
@@ -129,7 +143,7 @@ def register_media_routes(app: Robyn) -> None:
         Download button still saves them.
         """
         try:
-            file_path = unquote(request.query_params.get("path", ""))
+            file_path = media_id_from_query(request.query_params.get("path", ""))
             if not file_path:
                 return Response(
                     status_code=400,
@@ -182,7 +196,7 @@ def register_media_routes(app: Robyn) -> None:
         "Preparing 3.4 GB…" instead of a silent multi-second stall.
         """
         try:
-            file_path = unquote(request.query_params.get("path", ""))
+            file_path = media_id_from_query(request.query_params.get("path", ""))
             if not file_path:
                 return Response(status_code=400, description="", headers={})
             abs_path = media_abs_path_from_download_id(file_path, storage_service.root)
@@ -212,7 +226,7 @@ def register_media_routes(app: Robyn) -> None:
     async def delete_file(request):
         """Delete a media file by its relative path (passed as ?path=...)."""
         try:
-            file_path = unquote(request.query_params.get("path", ""))
+            file_path = media_id_from_query(request.query_params.get("path", ""))
             if not file_path:
                 return Response(
                     status_code=400,

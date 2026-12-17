@@ -26,8 +26,23 @@ import logging
 from robyn import Response, Robyn
 
 from ..services import ip_camera_recorder as iprec
+from ..services.dive_records import attach_stamp_to_active_dive
+from ..services.storage import DATA_ROOT
 
 logger = logging.getLogger(__name__)
+
+DIVES_DIR = DATA_ROOT / "dives"
+
+
+def _link_recording_to_dive(result: dict) -> None:
+    """Stamp the active dive record with this recording's dive stamp."""
+    stamp = result.get("base_stamp")
+    if not result.get("success") or not stamp:
+        return
+    try:
+        attach_stamp_to_active_dive(DIVES_DIR, stamp)
+    except Exception as e:
+        logger.warning("Could not link recording %s to the active dive: %s", stamp, e)
 
 
 def _json_response(result: dict, status_code: int = 200) -> Response:
@@ -61,7 +76,11 @@ async def _recorder_start_core(request):
     except Exception as e:
         logger.exception("recorder /start failed")
         return _json_response({"success": False, "message": str(e)}, 500)
-    code = 200 if result.get("success") else 400
+    # The dive script always names a phase; a bare start is a manual UI
+    # recording and need not belong to a dive.
+    if phase is not None:
+        _link_recording_to_dive(result)
+    code = 200 if result.get("success") else result.pop("http_status", 400)
     return _json_response(result, code)
 
 
@@ -90,6 +109,7 @@ async def _recorder_snapshot_core(request):
     except Exception as e:
         logger.exception("recorder /snapshot failed")
         return _json_response({"success": False, "message": str(e)}, 500)
+    _link_recording_to_dive(result)
     code = 200
     if not result.get("success"):
         # Pop the hint so it doesn't leak into the body; fall back to 400.

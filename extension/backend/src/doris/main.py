@@ -35,6 +35,7 @@ from .routes import (
 from .services import ip_camera_recorder
 from .services.agt_serial import reconcile_agt_serial
 from .services.camera_presets import apply_active_preset_best_effort
+from .services.dive_processing import recover_interrupted_runs
 from .services.dive_records import find_latest_active_dive_record
 from .services.external_storage import start_external_storage_setup
 from .services.frame import FrameService
@@ -154,6 +155,12 @@ def create_app() -> Robyn:
     async def on_startup():
         disable_usb_autosuspend(logger)
 
+        try:
+            for dive_id in recover_interrupted_runs(DATA_ROOT / "dives"):
+                logger.warning("Processing of %s was interrupted; marked failed", dive_id)
+        except Exception as e:
+            logger.warning("Interrupted-processing recovery skipped: %s", e)
+
         lua_deployed = deploy_lua_scripts(logger)
         deploy_artemis_svl(logger)
 
@@ -247,9 +254,12 @@ def create_app() -> Robyn:
         # Re-apply the active camera preset once the camera/manager have had
         # time to come up.  Best-effort and off the critical path: a missing
         # camera or an uninstalled br4kcam-manager just logs and moves on.
+        # The br4kcam-manager usually finishes booting after DORIS, so retry
+        # with backoff instead of giving up after a single shot (otherwise the
+        # active preset silently never applies on a cold boot).
         async def _apply_active_camera_preset() -> None:
             await asyncio.sleep(15)
-            await apply_active_preset_best_effort(logger)
+            await apply_active_preset_best_effort(logger, retries=10)
 
         asyncio.get_event_loop().create_task(_apply_active_camera_preset())
 
@@ -269,6 +279,16 @@ def create_app() -> Robyn:
     # resolves the on-disk path at request time, so files appearing on
     # the USB stick after boot are served correctly. Roots are created
     # if they don't exist so the registration never fails.
+    #
+    # ``show_files_listing`` has to stay on. Robyn 0.76's non-listing
+    # mode installs a guard that joins the raw request path — still
+    # percent-encoded — onto the directory and checks ``stat``. A space
+    # arrives as ``%20``, the stat misses, and the guard rejects the
+    # request before actix-files can decode it, so the download 302
+    # lands on "Not found". Listing mode skips that guard. actix-files
+    # percent-decodes the path itself and still refuses to leave the
+    # mount. The listing page is a side effect on a LAN that already
+    # serves these files without authentication.
     for streaming_route, streaming_dir in (
         ("/api/v1/media/raw/internal", str(DATA_ROOT)),
         ("/api/v1/media/raw/usb", str(settings.usb_mount_point.rstrip("/") or "/mnt/usb")),
@@ -284,7 +304,7 @@ def create_app() -> Robyn:
         app.serve_directory(
             route=streaming_route,
             directory_path=streaming_dir,
-            show_files_listing=False,
+            show_files_listing=True,
         )
 
     # Serve frontend static files if they exist

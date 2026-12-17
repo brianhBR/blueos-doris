@@ -117,13 +117,38 @@ Previous Dives page with the vehicle on deck:
 | `POST /api/v1/dive/history/:dive_id/process` | Start a run; returns a `session_id`, or 409 if one is already in flight |
 | `GET /api/v1/dive/process/status?session_id=&from_line=` | Poll steps and log lines; omit `session_id` to re-attach to the latest run |
 
-The job builds per-phase MP4s, verifies them before releasing the raw `.ts`
-segments, then copies the telemetry `.mcap`, autopilot BIN logs, videos, photos,
-extension logs, RadCam Spy session logs overlapping the dive, and the dive record
-to the USB stick. Every copy is size-verified and the stick is flushed before the
-UI reports it safe to remove. Only one run happens at a time, runs are safe to
-repeat, and steps needing a USB stick are skipped rather than failed so
-processing without one still builds videos and enriches the dive record.
+The job builds per-phase MP4s and verifies them before releasing the raw `.ts`
+segments. It then gathers everything for the dive into one dated folder:
+
+```
+DORIS/
+  2026-12-09_DorisHawaiiDock3/     videos, photos and the telemetry CSV
+    System Logs/
+      autopilot/                   ArduPilot BIN logs
+      telemetry/                   BlueOS recorder .mcap
+      dive_record/                 dive record and video manifest
+      camera/                      camera stream log, RadCam Spy session logs
+      kernel/                      dmesg
+      extension/                   DORIS extension and power logs
+  Unprocessed/dive_<stamp>/        recordings waiting to be processed
+```
+
+The folder name is the UTC start date and the dive name as typed, with spaces
+turned into `_` and characters a FAT stick cannot hold removed.
+
+The camera records straight to a mounted flash drive. Without one, it records
+to `userdata/DORIS` on the vehicle and processing builds the same tree there.
+Recording refuses to start, or stops cleanly, when the SD card falls below
+`internal_min_free_mb` (4 GB), and the home screen warns before a deploy that
+would record to the vehicle. Processing the dive again with a flash drive
+inserted copies its folder to the stick, then removes the vehicle's copy once
+every file has verified.
+
+Every copy is size-verified and the stick is flushed before the UI reports it
+safe to remove. Recordings are removed from `Unprocessed` only once all their
+files have a verified copy in the dive folder. Only one run happens at a time,
+and runs are safe to repeat. Sticks written by older builds (`DORIS/dives/`,
+`DORIS/system/`) are still read by the media library.
 
 To collect RadCam Spy logs while that extension is stopped, add a read-only bind
 to this extension's Custom Settings under `HostConfig.Binds`:

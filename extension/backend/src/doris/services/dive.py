@@ -293,7 +293,13 @@ class DiveService:
         return state_int is not None and state_int == 4
 
     async def get_status(self) -> dict:
-        """Read DORIS_START and DORIS_STATE from the PARAM_VALUE cache."""
+        """Read DORIS_START and DORIS_STATE from the PARAM_VALUE cache.
+
+        ``verified`` is True only when both parameters were read back from
+        the vehicle on this call.  Otherwise ``active`` falls back to the last
+        known DORIS_START, which is 0 in a freshly started backend, so callers
+        must not treat an unverified inactive status as the end of a dive.
+        """
         try:
             start_val = await self._read_param_float(PARAM_NAME)
             if start_val is not None:
@@ -308,6 +314,7 @@ class DiveService:
                 "value": value,
                 "active": active,
                 "completed": self._is_completed(state_int),
+                "verified": start_val is not None and state_val is not None,
                 "doris_script_state": state_int,
                 "doris_script_state_name": _DORIS_STATE_NAMES.get(state_int, None)
                 if state_int is not None
@@ -321,26 +328,32 @@ class DiveService:
                 "value": self._last_known_value,
                 "active": self._is_active(self._last_known_value, None),
                 "completed": False,
+                "verified": False,
                 "doris_script_state": None,
                 "doris_script_state_name": None,
             }
 
-    async def _read_param_float(self, name: str) -> float | None:
-        """Request a parameter and read the latest PARAM_VALUE from mavlink2rest."""
-        base = _mavlink2rest_url()
-        await self._request_param(name)
-        await asyncio.sleep(0.35)
+    async def _read_param_float(self, name: str, attempts: int = 3) -> float | None:
+        """Request a parameter and read it back from mavlink2rest.
 
-        resp = await self.client.get(
-            f"{base}/mavlink/vehicles/1/components/1/messages/PARAM_VALUE"
-        )
-        resp.raise_for_status()
-        data = resp.json()
-        message = data.get("message", {})
-        param_id = "".join(c for c in message.get("param_id", []) if c != "\x00")
-        if param_id != name:
-            return None
-        return float(message.get("param_value", 0.0))
+        mavlink2rest caches only the latest PARAM_VALUE of any name.  Right
+        after an autopilot boot the full parameter list is streaming, so the
+        cached message is usually some other parameter; retry before giving up.
+        """
+        base = _mavlink2rest_url()
+        for _ in range(attempts):
+            await self._request_param(name)
+            await asyncio.sleep(0.35)
+
+            resp = await self.client.get(
+                f"{base}/mavlink/vehicles/1/components/1/messages/PARAM_VALUE"
+            )
+            resp.raise_for_status()
+            message = resp.json().get("message", {})
+            param_id = "".join(c for c in message.get("param_id", []) if c != "\x00")
+            if param_id == name:
+                return float(message.get("param_value", 0.0))
+        return None
 
     async def _request_param(self, name: str) -> None:
         """Send PARAM_REQUEST_READ so the autopilot emits a fresh PARAM_VALUE."""

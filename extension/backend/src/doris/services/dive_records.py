@@ -11,6 +11,8 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .binlog import read_lastlog_num
+
 logger = logging.getLogger(__name__)
 
 _DIVE_FILE_RE = re.compile(r"^dive_(\d{4})\.json$")
@@ -26,6 +28,15 @@ def write_json_atomic(path: Path, payload: dict) -> None:
     tmp = path.with_suffix(path.suffix + ".part")
     tmp.write_text(json.dumps(payload, indent=2, default=str))
     os.replace(tmp, path)
+
+
+def _lastlog_num() -> int | None:
+    """The autopilot's latest log number, so later arm cycles can be excluded."""
+    try:
+        return read_lastlog_num()
+    except Exception as e:
+        logger.warning("Could not read LASTLOG at dive close: %s", e)
+        return None
 
 
 def update_active_dive_record(dives_dir: Path, new_status: str) -> Path | None:
@@ -48,6 +59,9 @@ def update_active_dive_record(dives_dir: Path, new_status: str) -> Path | None:
             if record.get("status") == "active":
                 record["status"] = new_status
                 record["ended_at"] = datetime.now(tz=timezone.utc).isoformat()
+                end_num = _lastlog_num()
+                if end_num is not None:
+                    record.setdefault("bin_log_end_num", end_num)
                 record.setdefault("processing_state", "pending")
                 write_json_atomic(dive_file, record)
                 logger.info("Dive record updated: %s -> %s", dive_file.name, new_status)
@@ -145,6 +159,30 @@ def _latest_active_dive_file(dives_dir: Path) -> Path | None:
         if record.get("status") == "active":
             return dive_file
     return None
+
+
+def attach_stamp_to_active_dive(dives_dir: Path, stamp: str) -> Path | None:
+    """Record the recorder's dive stamp on the active dive, if it has none.
+
+    Quiesce also stamps the record, but only when the dive ends cleanly; a
+    power cut or a missed shutdown handshake would leave the footage with no
+    link to its dive.  Stamping when recording starts closes that gap.  An
+    existing stamp is never replaced.  Returns the file written, or None.
+    """
+    target = _latest_active_dive_file(dives_dir)
+    if target is None:
+        return None
+    try:
+        record = json.loads(target.read_text())
+    except Exception as e:
+        logger.warning("attach_stamp: unreadable %s: %s", target.name, e)
+        return None
+    if record.get("dive_stamp"):
+        return None
+    record["dive_stamp"] = stamp
+    write_json_atomic(target, record)
+    logger.info("Dive stamp %s attached to %s", stamp, target.name)
+    return target
 
 
 def append_camera_sample_to_dive(

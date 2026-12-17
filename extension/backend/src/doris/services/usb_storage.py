@@ -162,11 +162,19 @@ def usb_has_room_for_recording() -> bool:
 
 
 def _candidate_recording_bases(relative_subpath: str) -> list[str]:
-    """Ordered directory roots to try (DropCam mount, then host ``/mnt`` USB)."""
+    """Ordered directory roots to try (DropCam mount, then host ``/mnt`` USB).
+
+    A mount point with nothing mounted on it is an ordinary directory on the
+    container's filesystem, i.e. the SD card.  Writing there would hide the
+    files under the next stick that mounts and lose them when the container
+    is recreated, so only live mounts are offered.
+    """
     root = settings.usb_doris_folder.strip("/").strip() or "DORIS"
     rel = relative_subpath.strip("/").strip()
     mp = _mount_point()
-    bases = [os.path.join(mp, root, rel)]
+    bases: list[str] = []
+    if os.path.ismount(mp):
+        bases.append(os.path.join(mp, root, rel))
     # When ``external_storage`` already mounted the same disk at ``/mnt``,
     # a second mount at ``/mnt/usb`` fails — use the live mount instead.
     if mp.rstrip("/") != "/mnt" and os.path.ismount("/mnt"):
