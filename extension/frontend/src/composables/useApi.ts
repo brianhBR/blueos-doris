@@ -79,7 +79,19 @@ export interface SafeSurfaceStatus {
     applied: boolean
     release: Record<string, unknown>
     critical_mismatches: Record<string, unknown>
+    warnings: string[]
   }
+}
+
+export interface BatteryCapacityOption {
+  capacity_mah: number
+  label: string
+}
+
+export interface BatteryCapacityStatus {
+  capacity_mah: number | null
+  known: boolean
+  options: BatteryCapacityOption[]
 }
 
 export interface LocationInfo {
@@ -481,8 +493,9 @@ async function postApi<T>(endpoint: string, body?: unknown): Promise<T> {
   if (!response.ok) {
     let detail = `${response.status} ${response.statusText}`
     try {
-      const errBody = await response.json() as { error?: string }
+      const errBody = await response.json() as { error?: string; blockers?: string[] }
       if (errBody?.error) detail = errBody.error
+      if (errBody?.blockers?.length) detail = [detail, ...errBody.blockers].join('. ')
     } catch {
       /* non-JSON error body */
     }
@@ -605,6 +618,44 @@ export function useSafeSurfaceStatus() {
     loading: readonly(loading),
     error: readonly(error),
     fetchSafeSurfaceStatus,
+  }
+}
+
+export function useBatteryCapacity() {
+  const status = ref<BatteryCapacityStatus | null>(null)
+  const saving = ref(false)
+  const error = ref<string | null>(null)
+
+  async function fetchBatteryCapacity(): Promise<void> {
+    error.value = null
+    try {
+      status.value = await fetchApi<BatteryCapacityStatus>('/frame/battery-capacity')
+    } catch (e) {
+      error.value = e instanceof Error ? e.message : 'Failed to read battery capacity'
+    }
+  }
+
+  async function setBatteryCapacity(capacityMah: number): Promise<boolean> {
+    saving.value = true
+    error.value = null
+    try {
+      await postApi('/frame/battery-capacity', { capacity_mah: capacityMah })
+      await fetchBatteryCapacity()
+      return true
+    } catch (e) {
+      error.value = e instanceof Error ? e.message : 'Failed to set battery capacity'
+      return false
+    } finally {
+      saving.value = false
+    }
+  }
+
+  return {
+    status: readonly(status),
+    saving: readonly(saving),
+    error: readonly(error),
+    fetchBatteryCapacity,
+    setBatteryCapacity,
   }
 }
 
@@ -1754,6 +1805,8 @@ export function useDiveControl() {
       if (result.success) {
         await fetchDiveStatus()
         await fetchDiveMission()
+      } else {
+        error.value = result.message || 'Failed to start dive'
       }
       return result
     } catch (e) {

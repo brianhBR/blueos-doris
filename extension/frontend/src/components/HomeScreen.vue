@@ -62,6 +62,7 @@ const {
   startDive,
   stopDive,
   loading: diveLoading,
+  error: diveError,
   fetchDiveStatus,
   fetchDiveMission,
 } = useDiveControl()
@@ -189,6 +190,7 @@ onUnmounted(() => {
 })
 
 const diveName = ref('')
+const startError = ref('')
 const receiptNotice = ref('')
 const receiptText = ref('')
 const receiptFilename = ref('doris-dive-receipt.txt')
@@ -464,7 +466,12 @@ async function handleStartDive() {
   if (Number.isFinite(level)) diveData.battery_level = level
   receiptNotice.value = ''
   receiptText.value = ''
+  startError.value = ''
   const result = await startDive(selectedConfiguration.value, diveData)
+  if (!result?.success) {
+    startError.value = (result?.message || diveError.value || 'Failed to start dive')
+      .replace(/^API error:\s*/, '')
+  }
   if (result?.success && result.receipt) {
     receiptText.value = result.receipt
     receiptFilename.value = result.receipt_filename || 'doris-dive-receipt.txt'
@@ -705,6 +712,14 @@ const formatReleaseTime = (date: Date) => {
         style="color: #FCD869"
       >
         Mission loaded — ready for deployment.
+      </p>
+      <p
+        v-if="startError && !isDiving"
+        class="text-sm mt-3 flex items-start gap-2"
+        style="color: #FF6B6B"
+      >
+        <AlertTriangle class="w-4 h-4 flex-shrink-0 mt-0.5" style="color: #DD2C1D" />
+        <span>Mission was not loaded: {{ startError }}</span>
       </p>
       <p
         v-if="recordingToVehicle"
